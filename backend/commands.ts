@@ -3,7 +3,7 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
-import { execSync } from 'child_process';
+import { execSync, execFile } from 'child_process';
 import { AgentType } from './types';
 
 interface CommandDef {
@@ -26,6 +26,8 @@ interface ModelOption {
   description: string;
   contextLimit?: number;
   free?: boolean;
+  // 由本机 CLI 直接列出（如 `opencode models`），可用性取决于本机 CLI 登录状态而非数据库 provider 授权
+  fromCli?: boolean;
 }
 
 interface EffortOption {
@@ -174,10 +176,14 @@ function loadClaudeModels(workdir?: string): ModelOption[] {
   }
 }
 
-// OpenCode - 动态获取免费模型 + 配置文件中的模型
+// OpenCode - 动态获取模型列表 + 配置文件中的模型
 let _opencodeModelsCache: ModelOption[] | null = null;
 let _opencodeModelsCacheTime: number = 0;
-const OPENCODE_CACHE_TTL = 24 * 60 * 60 * 1000; // 24小时
+// `opencode models` 只需 ~100ms，短 TTL 可让新登录的 provider（如 opencode-go）尽快出现在列表里；
+// 过长（曾为 24 小时）会导致登录后模型长时间不可见
+const OPENCODE_CACHE_TTL = 60 * 1000; // 1分钟
+// 本地部署的 provider（如 ollama），不在模型选择里展示
+const LOCAL_PROVIDERS = new Set(['ollama', 'lmstudio', 'llamacpp', 'localai']);
 
 function loadOpenCodeModels(): ModelOption[] {
   if (_opencodeModelsCache && (Date.now() - _opencodeModelsCacheTime < OPENCODE_CACHE_TTL)) return _opencodeModelsCache;
@@ -208,26 +214,30 @@ function loadOpenCodeModels(): ModelOption[] {
       const fullId = line.trim();
       if (!fullId || !fullId.includes('/')) continue;
       if (seen.has(fullId)) continue;
+      if (LOCAL_PROVIDERS.has(fullId.split('/')[0])) continue;
       // 无 cost JSON 时：ID 含 -free 视为免费模型
       const isFree = /-free$/i.test(fullId) || fullId.includes('-free');
       models.push({
         id: fullId,
         name: fullId.split('/').pop() || fullId,
         description: isFree ? '免费' : 'OpenCode',
-        free: isFree
+        free: isFree,
+        fromCli: true
       });
       seen.add(fullId);
     }
     console.log(`[OpenCode] 动态读取到 ${models.length} 个模型`);
   } catch (e: any) {
-    console.warn('[OpenCode] 动态读取模型失败，使用硬编码列表:', e.message);
-    // 降级：硬编码的免费模型
-    const fallback = [
-      { id: 'opencode/gpt-5-nano', name: 'GPT-5 Nano', description: '免费 · 400K ctx · 推理', free: true },
-      { id: 'opencode/big-pickle', name: 'Big Pickle', description: '免费 · 200K ctx · 推理', free: true },
-      { id: 'opencode/minimax-m2.5-free', name: 'MiniMax M2.5 Free', description: '免费 · 204K ctx', free: true },
-      { id: 'opencode/nemotron-3-super-free', name: 'Nemotron 3 Super Free', description: '免费 · 204K ctx', free: true },
-    ];
+    console.warn('[OpenCode] 动态读取模型失败，使用上次结果/硬编码列表:', e.message);
+    // 降级顺序：上次成功的缓存 > 硬编码的免费模型
+    const fallback = _opencodeModelsCache && _opencodeModelsCache.length > 0
+      ? _opencodeModelsCache
+      : [
+        { id: 'opencode/gpt-5-nano', name: 'GPT-5 Nano', description: '免费 · 400K ctx · 推理', free: true },
+        { id: 'opencode/big-pickle', name: 'Big Pickle', description: '免费 · 200K ctx · 推理', free: true },
+        { id: 'opencode/minimax-m2.5-free', name: 'MiniMax M2.5 Free', description: '免费 · 204K ctx', free: true },
+        { id: 'opencode/nemotron-3-super-free', name: 'Nemotron 3 Super Free', description: '免费 · 204K ctx', free: true },
+      ];
     for (const m of fallback) {
       if (!seen.has(m.id)) {
         models.push(m);
@@ -353,89 +363,165 @@ function getDefaultCodexModels(): ModelOption[] {
 // Mimo - 从 mimo CLI 获取模型列表
 let _mimoModelsCache: ModelOption[] | null = null;
 let _mimoModelsCacheTime: number = 0;
-const MIMO_CACHE_TTL = 24 * 60 * 60 * 1000; // 24小时
+let _mimoRefreshPromise: Promise<void> | null = null;
+// `mimo models --verbose` 约需 3 秒且会阻塞事件循环，所以用短 TTL + 后台异步刷新：
+// 过期时先返回旧列表，同时异步重新读取，新登录的 provider（如 opencode-go）很快会出现在列表里
+const MIMO_CACHE_TTL = 60 * 1000; // 1分钟
 
-function loadMimoModels(): ModelOption[] {
-  if (_mimoModelsCache && (Date.now() - _mimoModelsCacheTime < MIMO_CACHE_TTL)) return _mimoModelsCache;
+// opencode-go 订阅账户实际可用的模型（go API 只返回订阅允许的模型，mimo CLI 会列出整个目录）
+const OPENCODE_GO_PROVIDER = 'opencode-go';
+const OPENCODE_GO_MODELS_URL = 'https://opencode.ai/inference/go/openai/v1/models';
+let _opencodeGoAllowed: Set<string> | null = null;
+let _opencodeGoAllowedTime: number = 0;
 
+function getOpencodeGoApiKey(): string | null {
+  try {
+    const authPath = path.join(process.env.HOME || '/root', '.local', 'share', 'mimocode', 'auth.json');
+    const auth = JSON.parse(fs.readFileSync(authPath, 'utf-8'));
+    const key = auth?.[OPENCODE_GO_PROVIDER]?.key;
+    return typeof key === 'string' && key ? key : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function fetchOpencodeGoAllowed(): Promise<Set<string> | null> {
+  if (_opencodeGoAllowed && (Date.now() - _opencodeGoAllowedTime < MIMO_CACHE_TTL)) return _opencodeGoAllowed;
+  const key = getOpencodeGoApiKey();
+  if (!key) return _opencodeGoAllowed;
+  try {
+    const res = await fetch(OPENCODE_GO_MODELS_URL, {
+      headers: { Authorization: `Bearer ${key}` },
+      signal: AbortSignal.timeout(10000)
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json: any = await res.json();
+    const ids: string[] = (json?.data || [])
+      .map((m: any) => m?.id)
+      .filter((id: any): id is string => typeof id === 'string' && id.length > 0);
+    if (ids.length > 0) {
+      _opencodeGoAllowed = new Set(ids);
+      _opencodeGoAllowedTime = Date.now();
+    }
+  } catch (e: any) {
+    console.warn('[Mimo] 获取 opencode-go 可用模型失败，暂不过滤:', e.message);
+  }
+  return _opencodeGoAllowed;
+}
+
+// 只保留 go 订阅实际可用的模型；拿不到可用列表时保持原样
+function filterOpencodeGoModels(models: ModelOption[], goAllowed: Set<string> | null): ModelOption[] {
+  if (!goAllowed) return models;
+  const prefix = OPENCODE_GO_PROVIDER + '/';
+  return models.filter(m => !m.id.startsWith(prefix) || goAllowed.has(m.id.slice(prefix.length)));
+}
+
+function formatMimoCtx(tokens: number): string {
+  if (!tokens) return '';
+  if (tokens >= 1000000) return `${(tokens / 1000000).toFixed(0)}M`;
+  if (tokens >= 1000) return `${Math.round(tokens / 1000)}K`;
+  return String(tokens);
+}
+
+// 输出是多组 "provider/model\n{JSON}" 格式，用大括号计数解析
+function parseMimoModelsOutput(output: string): ModelOption[] {
   const models: ModelOption[] = [];
   const seen = new Set<string>();
+  const lines = output.split('\n');
+  let jsonStart = -1;
+  let braceCount = 0;
 
-  // 格式化上下文大小
-  const formatCtx = (tokens: number): string => {
-    if (!tokens) return '';
-    if (tokens >= 1000000) return `${(tokens / 1000000).toFixed(0)}M`;
-    if (tokens >= 1000) return `${Math.round(tokens / 1000)}K`;
-    return String(tokens);
-  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim().startsWith('{') && jsonStart === -1) {
+      jsonStart = i;
+      braceCount = 0;
+    }
+    if (jsonStart !== -1) {
+      for (const ch of line) {
+        if (ch === '{') braceCount++;
+        if (ch === '}') braceCount--;
+      }
+      if (braceCount === 0) {
+        const jsonStr = lines.slice(jsonStart, i + 1).join('\n');
+        try {
+          const model = JSON.parse(jsonStr);
+          if (model.id && model.providerID) {
+            const fullId = `${model.providerID}/${model.id}`;
+            if (!seen.has(fullId)) {
+              const ctx = formatMimoCtx(model.limit?.context);
+              const caps: string[] = [];
+              if (model.capabilities?.reasoning) caps.push('推理');
+              if (model.capabilities?.input?.image) caps.push('图像');
+              if (model.capabilities?.toolcall) caps.push('工具');
 
-  // 动态运行 mimo models --verbose 获取模型列表
-  try {
-    const mimoBin = process.env.MIMO_CLI_PATH || 'mimo';
-    const output = execSync(`${mimoBin} models --verbose`, {
+              // 判断是否免费
+              const isFree = model.cost && model.cost.input === 0 && model.cost.output === 0;
+              const freeTag = isFree ? ' · 免费' : '';
+
+              models.push({
+                id: fullId,
+                name: model.name || model.id,
+                description: `${model.providerID}${ctx ? ' · ' + ctx + ' ctx' : ''}${freeTag}${caps.length ? ' · ' + caps.join('/') : ''}`,
+                contextLimit: model.limit?.context || 0,
+                free: isFree,
+                fromCli: true
+              });
+              seen.add(fullId);
+            }
+          }
+        } catch (e) { /* 忽略解析失败 */ }
+        jsonStart = -1;
+      }
+    }
+  }
+  return models;
+}
+
+function runMimoModelsCli(): Promise<string> {
+  const mimoBin = process.env.MIMO_CLI_PATH || 'mimo';
+  return new Promise((resolve, reject) => {
+    execFile(mimoBin, ['models', '--verbose'], {
       encoding: 'utf-8',
       timeout: 30000,
       maxBuffer: 10 * 1024 * 1024,
       env: process.env
+    }, (err: any, stdout: string) => err ? reject(err) : resolve(stdout || ''));
+  });
+}
+
+function refreshMimoModelsAsync(): Promise<void> {
+  if (_mimoRefreshPromise) return _mimoRefreshPromise;
+  _mimoRefreshPromise = (async () => {
+    const [output, goAllowed] = await Promise.all([runMimoModelsCli(), fetchOpencodeGoAllowed()]);
+    const models = parseMimoModelsOutput(output);
+    _mimoModelsCache = filterOpencodeGoModels(models.length > 0 ? models : getDefaultMimoModels(), goAllowed);
+    console.log(`[Mimo] 动态读取到 ${_mimoModelsCache.length} 个模型`);
+  })()
+    .catch((e: any) => {
+      console.warn('[Mimo] 动态读取模型失败，保留上次结果/硬编码列表:', e.message);
+      if (!_mimoModelsCache) _mimoModelsCache = getDefaultMimoModels();
+    })
+    .finally(() => {
+      // 失败时也更新时间戳，避免每次请求都重复触发失败重试
+      _mimoModelsCacheTime = Date.now();
+      _mimoRefreshPromise = null;
     });
+  return _mimoRefreshPromise;
+}
 
-    // 输出是多组 "provider/model\n{JSON}" 格式，用大括号计数解析
-    const lines = output.split('\n');
-    let jsonStart = -1;
-    let braceCount = 0;
+async function loadMimoModels(): Promise<ModelOption[]> {
+  if (_mimoModelsCache && (Date.now() - _mimoModelsCacheTime < MIMO_CACHE_TTL)) return _mimoModelsCache;
 
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (line.trim().startsWith('{') && jsonStart === -1) {
-        jsonStart = i;
-        braceCount = 0;
-      }
-      if (jsonStart !== -1) {
-        for (const ch of line) {
-          if (ch === '{') braceCount++;
-          if (ch === '}') braceCount--;
-        }
-        if (braceCount === 0) {
-          const jsonStr = lines.slice(jsonStart, i + 1).join('\n');
-          try {
-            const model = JSON.parse(jsonStr);
-            if (model.id && model.providerID) {
-              const fullId = `${model.providerID}/${model.id}`;
-              if (!seen.has(fullId)) {
-                const ctx = formatCtx(model.limit?.context);
-                const caps: string[] = [];
-                if (model.capabilities?.reasoning) caps.push('推理');
-                if (model.capabilities?.input?.image) caps.push('图像');
-                if (model.capabilities?.toolcall) caps.push('工具');
-
-                // 判断是否免费
-                const isFree = model.cost && model.cost.input === 0 && model.cost.output === 0;
-                const freeTag = isFree ? ' · 免费' : '';
-
-                models.push({
-                  id: fullId,
-                  name: model.name || model.id,
-                  description: `${model.providerID}${ctx ? ' · ' + ctx + ' ctx' : ''}${freeTag}${caps.length ? ' · ' + caps.join('/') : ''}`,
-                  contextLimit: model.limit?.context || 0,
-                  free: isFree
-                });
-                seen.add(fullId);
-              }
-            }
-          } catch (e) { /* 忽略解析失败 */ }
-          jsonStart = -1;
-        }
-      }
-    }
-    console.log(`[Mimo] 动态读取到 ${models.length} 个模型`);
-  } catch (e: any) {
-    console.warn('[Mimo] 动态读取模型失败，使用硬编码列表:', e.message);
-    return getDefaultMimoModels();
+  // 已有缓存但过期：立即返回旧列表，后台异步刷新
+  if (_mimoModelsCache) {
+    void refreshMimoModelsAsync();
+    return _mimoModelsCache;
   }
 
-  _mimoModelsCache = models.length > 0 ? models : getDefaultMimoModels();
-  _mimoModelsCacheTime = Date.now();
-  return _mimoModelsCache;
+  // 冷启动（首次加载）：异步读取一次
+  await refreshMimoModelsAsync();
+  return _mimoModelsCache || getDefaultMimoModels();
 }
 
 function getDefaultMimoModels(): ModelOption[] {
@@ -449,11 +535,11 @@ function getDefaultMimoModels(): ModelOption[] {
     { id: 'xiaomi/mimo-v2.5-pro', name: 'MiMo-V2.5-Pro', description: 'xiaomi · 256K ctx · 推理/图像/工具', contextLimit: 262144 },
     { id: 'xiaomi/mimo-v2.5-pro-ultraspeed', name: 'MiMo-V2.5-Pro-UltraSpeed', description: 'xiaomi · 256K ctx · 推理/工具', contextLimit: 262144 },
   ];
-  return defaults.map(m => ({ id: m.id, name: m.name, description: m.description, contextLimit: m.contextLimit, free: m.free }));
+  return defaults.map(m => ({ id: m.id, name: m.name, description: m.description, contextLimit: m.contextLimit, free: m.free, fromCli: true }));
 }
 
 // 按 agentType 获取模型列表
-function getModelsForAgent(agentType: AgentType, workdir?: string): ModelOption[] {
+async function getModelsForAgent(agentType: AgentType, workdir?: string): Promise<ModelOption[]> {
   switch (agentType) {
     case 'claude-code':
       return loadClaudeModels(workdir);
@@ -462,7 +548,7 @@ function getModelsForAgent(agentType: AgentType, workdir?: string): ModelOption[
     case 'codex':
       return loadCodexModels();
     case 'mimo':
-      return loadMimoModels();
+      return await loadMimoModels();
     default:
       return loadClaudeModels(workdir);
   }

@@ -2457,7 +2457,7 @@ export default function ChatPanel({
                   <Brain size={16} style={{ color: openPopover === 'model' ? 'var(--accent-primary)' : 'var(--text-muted)' }} />
                 </button>
                 {openPopover === 'model' && (
-                  <div className="absolute bottom-full left-0 mb-1 rounded-lg shadow-lg py-1 min-w-[140px] z-50 option-popover"
+                  <div className="absolute bottom-full left-0 mb-1 rounded-lg shadow-lg py-1 min-w-[140px] max-h-[300px] overflow-y-auto z-50 option-popover"
                     style={{ background: 'var(--bg-primary)', border: '1px solid var(--border-subtle)' }}>
                     <button
                       onClick={() => { updateOption('model', ''); setOpenPopover(null) }}

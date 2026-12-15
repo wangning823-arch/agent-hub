@@ -82,20 +82,13 @@ async function initApp(): Promise<void> {
     try { saveTokenStatsToFile(); } catch (e) { console.error('[DB] Token统计保存失败:', e); }
   }, 10000);
 
-  // 每 24 小时自动刷新 OpenCode 免费模型缓存（空闲时预加载，避免用户请求时阻塞）
-  setInterval(() => {
-    try {
-      const commands = require('./commands');
-      if (typeof commands.clearModelCache === 'function') {
-        commands.clearModelCache();
-        // 预加载：清除缓存后立即调用，下次用户请求无需等待
-        if (typeof commands.getModelsForAgent === 'function') {
-          commands.getModelsForAgent('opencode');
-        }
-        console.log('[OpenCode] 模型缓存已自动刷新');
-      }
-    } catch (e) { console.error('[OpenCode] 模型缓存刷新失败:', e); }
-  }, 24 * 60 * 60 * 1000);
+  // 模型缓存 TTL 很短（1 分钟），请求时会自动重新读取 CLI，这里只需预加载一次
+  try {
+    const commands = require('./commands');
+    if (typeof commands.getModelsForAgent === 'function') {
+      await commands.getModelsForAgent('opencode');
+    }
+  } catch (e) { console.error('[OpenCode] 模型预加载失败:', e); }
 
   const tokenTracker = new TokenTracker();
   sessionManager = new SessionManager(tokenTracker);

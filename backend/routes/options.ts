@@ -5,11 +5,11 @@ const { PERMISSION_MODES, MODELS, EFFORT_LEVELS, getModesForAgent, getModelsForA
 export default () => {
   const router = Router();
 
-  router.get('/', (req: Request, res: Response) => {
+  router.get('/', async (req: Request, res: Response) => {
     const agentType = (req.query.agentType as string) || 'claude-code';
     const workdir = (req.query.workdir as string) || '';
     console.log('[options] agentType:', agentType, 'workdir:', workdir || '(global)');
-    let models = getModelsForAgent(agentType, workdir);
+    let models = await getModelsForAgent(agentType, workdir);
 
     // 按用户权限过滤模型（admin 看所有）
     if (req.user && req.user.role !== 'admin') {
@@ -34,8 +34,8 @@ export default () => {
       const allPids = new Set([...assignedPids, ...personalPids]);
 
       if (allPids.size === 0) {
-        // 保留动态获取的免费模型
-        models = models.filter((m: any) => !!m.free);
+        // 保留本机 CLI 动态获取的模型（如 opencode / opencode-go 及免费模型）
+        models = models.filter((m: any) => !!m.free || !!m.fromCli);
       } else {
         // 获取这些 Provider 下所有 Model IDs
         const pidList = [...allPids].map(id => `'${id.replace(/'/g, "''")}'`).join(',');
@@ -46,8 +46,8 @@ export default () => {
         }
 
         models = models.filter((m: any) => {
-          // 动态获取的免费模型不受 provider 权限限制
-          if (m.free) return true;
+          // 本机 CLI 直接列出的模型（opencode / opencode-go 等）取决于本机登录状态，不受 provider 权限限制
+          if (m.free || m.fromCli) return true;
           // 对于 opencode 和 codex，model ID 格式是 "provider_id/model_id"
           if (agentType === 'opencode' || agentType === 'codex') {
             const parts = m.id.split('/');
