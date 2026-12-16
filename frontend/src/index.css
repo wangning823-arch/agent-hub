@@ -693,6 +693,10 @@ code {
   background: var(--accent-primary-soft);
   color: var(--accent-primary);
 }
+.badge-project {
+  background: var(--success-soft);
+  color: var(--success);
+}
 .badge-success {
   background: var(--success-soft);
   color: var(--success);

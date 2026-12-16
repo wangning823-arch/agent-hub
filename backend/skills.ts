@@ -101,7 +101,8 @@ function getTranslatedDescription(skill: SkillItem): string {
  * 解析 YAML frontmatter
  */
 function parseFrontmatter(content: string): Record<string, string> {
-  const match = content.match(/^---\n([\s\S]*?)\n---\n/);
+  const normalized = content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  const match = normalized.match(/^---\n([\s\S]*?)\n---\n/);
   if (!match) return {};
 
   const frontmatter: Record<string, string> = {};
@@ -298,23 +299,56 @@ function loadCodexExtensions(): SkillItem[] {
 }
 
 /**
+ * 项目级 Skills 扫描目录（相对项目根目录）
+ */
+const PROJECT_SKILL_DIRS: string[] = [
+  '.mimocode/skills',
+  '.mimocode/skill',
+  '.agents/skills',
+  '.opencode/skills',
+  '.opencode/skill',
+  '.claude/skills'
+];
+
+/**
+ * 扫描当前项目目录下的自建 Skills
+ */
+function loadProjectSkills(workdir?: string): SkillItem[] {
+  if (!workdir) return [];
+
+  const skills: SkillItem[] = [];
+  const seen = new Set<string>();
+
+  for (const relDir of PROJECT_SKILL_DIRS) {
+    const dirPath = path.join(workdir, relDir);
+    for (const skill of scanSkillsDir(dirPath, relDir)) {
+      const key = (skill.name || skill.id).toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      skills.push({ ...skill, source: 'project' });
+    }
+  }
+
+  return skills;
+}
+
+/**
  * 获取指定 Agent 类型的 Skills
  */
-function getSkillsForAgent(agentType: AgentType): SkillItem[] {
+function getSkillsForAgent(agentType: AgentType, workdir?: string): SkillItem[] {
   let skills: SkillItem[];
   switch (agentType) {
     case 'claude-code':
       skills = loadClaudeCodeSkills();
       break;
     case 'opencode':
-      skills = loadOpenCodePlugins();
+      skills = [...loadProjectSkills(workdir), ...loadOpenCodePlugins()];
       break;
     case 'codex':
       skills = loadCodexExtensions();
       break;
     case 'mimo':
-      // Mimo 暂不支持 skills，返回空列表
-      skills = [];
+      skills = loadProjectSkills(workdir);
       break;
     default:
       skills = [];
@@ -406,5 +440,6 @@ export {
   installSkill,
   uninstallClaudePlugin,
   scanSkillsDir,
-  parseFrontmatter
+  parseFrontmatter,
+  loadProjectSkills
 };

@@ -268,13 +268,15 @@ export default function Sidebar({
     return skill.plugin || skill.id || ''
   }
 
+  const skillsWorkdir = workdir || projects.find(p => p.id === selectedProjectId)?.workdir || ''
+
   useEffect(() => {
     loadOptions()
     loadCommands()
     loadTags()
     loadSkills()
     loadProjects()
-  }, [agentType, workdir])
+  }, [agentType, workdir, skillsWorkdir])
 
   // 同步父组件传入的 activeProjectId
   useEffect(() => {
@@ -453,7 +455,10 @@ export default function Sidebar({
 
   const loadSkills = async () => {
     try {
-      const data = await fetch(`${API_BASE}/skills/${agentType}`).then(r => r.json())
+      const params = new URLSearchParams()
+      if (skillsWorkdir) params.set('workdir', skillsWorkdir)
+      const qs = params.toString()
+      const data = await fetch(`${API_BASE}/skills/${agentType}${qs ? `?${qs}` : ''}`).then(r => r.json())
       setSkills(data.skills || [])
     } catch (error) { console.error('加载 Skills 失败:', error) }
   }
@@ -465,7 +470,7 @@ export default function Sidebar({
       const res = await fetch(`${API_BASE}/skills/install`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ agentType, source: installSource.trim() })
+        body: JSON.stringify({ agentType, source: installSource.trim(), workdir: skillsWorkdir || undefined })
       })
       const result = await res.json()
       if (result.success) {
@@ -1015,6 +1020,7 @@ export default function Sidebar({
                   >
                     <div className="flex items-center gap-2">
                       <span className="text-sm" style={{ color: 'var(--text-primary)' }}>{skill.name}</span>
+                      {skill.source === 'project' && <span className="badge badge-project">项目</span>}
                       {skill.source === 'official' && <span className="badge badge-official">官方</span>}
                       {skill.source === 'local' && <span className="badge badge-local">本地</span>}
                     </div>
