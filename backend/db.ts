@@ -810,6 +810,9 @@ async function initDb(): Promise<CompatDatabase> {
 
   await initTokenStatsDb();
 
+  // 每日备份 + 每小时清理（含启动时的首次备份）
+  startDailyBackup();
+
   console.log('数据库初始化完成');
   return db;
 }
@@ -1365,7 +1368,7 @@ function startDailyBackup(): void {
       }
     }
 
-    cleanupOldBackups(30);
+    cleanupOldBackups(7);
   };
 
   const cleanupOldBackups = (daysToKeep: number): void => {
@@ -1376,11 +1379,17 @@ function startDailyBackup(): void {
     const files = fs.readdirSync(backupDir);
 
     for (const file of files) {
+      // 只清理本函数生成的 .db 备份，不动子目录（如手工备份）和其它文件
+      if (!file.endsWith('.db')) continue;
       const filePath = path.join(backupDir, file);
-      const stat = fs.statSync(filePath);
-      if (stat.mtimeMs < cutoff) {
-        fs.unlinkSync(filePath);
-        console.log(`已删除过期备份: ${file}`);
+      try {
+        const stat = fs.statSync(filePath);
+        if (stat.isFile() && stat.mtimeMs < cutoff) {
+          fs.unlinkSync(filePath);
+          console.log(`已删除过期备份: ${file}`);
+        }
+      } catch (e) {
+        console.warn(`清理备份 ${file} 失败:`, (e as Error).message);
       }
     }
   };
@@ -1391,6 +1400,13 @@ function startDailyBackup(): void {
   tomorrow.setHours(0, 0, 0, 0);
 
   const msUntilMidnight = tomorrow.getTime() - now.getTime();
+
+  // 启动时先备份一次，避免要等到午夜才存在可恢复的备份
+  try {
+    doBackup();
+  } catch (e) {
+    console.error('启动备份失败:', e);
+  }
 
   setTimeout(() => {
     doBackup();
