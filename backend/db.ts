@@ -17,8 +17,41 @@ const tokenStatsDbPath: string = path.join(dataDir, 'token-stats.db');
 
 let db: SqlJsDatabase | null = null;
 let tokenStatsDb: SqlJsDatabase | null = null;
-let saving = false; // 防止并发写入导致 .tmp 文件竞争
-let needsSave = false; // 标记是否有待保存的数据
+let flushing = false; // 防止 flushToFile 重入（.tmp 文件竞争）
+
+// 落盘脏标记：saveToFile()/saveTokenStats() 只标记，真正导出由 flushToFile() 统一执行
+let mainDirty = false;
+let tokenDirty = false;
+
+// ========== 数据库自愈（sql.js WASM/句柄损坏时自动重载）==========
+// 背景：sql.js 的 export() 是 close→读文件→reopen，一旦中途失败就会留下悬空句柄，
+// 之后所有 db.exec()/db.export() 都会抛 memory access out of bounds 等 WASM 错误。
+// 这里用“从磁盘重建连接”自愈，并用冷却/熔断防止反复重建。
+let SqlJsModule: any = null; // initSqlJs() 返回的模块，自愈时同步重建用
+let initSqlJsFn: typeof initSqlJs = initSqlJs; // 运行时重建后会被替换成新的模块入口
+let recovering = false;
+let lastRecoverAt = 0;
+let tier1Recoveries = 0; // 连续同步重建成功次数：≥2 仍出错说明同步重建无效，升级为运行时重建
+let consecutiveRecoverFails = 0;
+let circuitOpenUntil = 0; // 熔断截止时间戳
+let fullReloadPromise: Promise<void> | null = null;
+
+const RECOVER_COOLDOWN_MS = 30_000; // 两次重建之间的最小间隔
+const MAX_RECOVER_FAILS = 3; // 连续失败达到该次数后熔断
+const CIRCUIT_OPEN_MS = 5 * 60_000; // 熔断时长
+
+// 只有这一类错误才触发自愈；普通 SQL 错误（no such table / UNIQUE constraint 等）不触发
+const RECOVERABLE_DB_ERROR_PATTERNS = [
+  'memory access out of bounds',
+  'function signature mismatch',
+  'table index is out of bounds',
+  'bad parameter or other API misuse',
+  'out of memory',
+  'unreachable',
+  'divide by zero',
+  'integer overflow',
+  'invalid conversion to integer',
+];
 
 async function recoverFromBackup(SQL: any): Promise<boolean> {
   const backupDir = path.join(dataDir, 'backups');
@@ -41,7 +74,7 @@ async function recoverFromBackup(SQL: any): Promise<boolean> {
         console.log(`[数据库恢复] 从备份 ${file} 恢复成功，用户数: ${count}`);
         db = testDb;
         // 用恢复的数据覆盖损坏的文件
-        saveToFile();
+        flushToFile(true);
         return true;
       }
       testDb.close();
@@ -90,7 +123,8 @@ function seedDefaultAdmin(_db: SqlJsDatabase): void {
 }
 
 async function initDb(): Promise<SqlJsDatabase> {
-  const SQL = await initSqlJs();
+  const SQL = await initSqlJsFn();
+  SqlJsModule = SQL;
 
   let data: Buffer | null = null;
   if (fs.existsSync(dbPath)) {
@@ -582,7 +616,7 @@ async function initDb(): Promise<SqlJsDatabase> {
   await migrateFromJson();
   await migrateProjectsFromJson();
   await migrateModelsFromConfigFiles();
-  saveToFile();
+  flushToFile(true);
 
   // 启动验证：检查关键表是否存在且可读
   try {
@@ -602,45 +636,227 @@ async function initDb(): Promise<SqlJsDatabase> {
   return db;
 }
 
+/**
+ * 请求落盘（只标记脏，不立即导出）。
+ *
+ * sql.js 的 export() 是 close→读文件→reopen，并把整个数据库文件重写一遍；
+ * 本项目里它曾被高频调用（单次进程启动 6 万+ 次，每次 18MB），既是大量磁盘写入，
+ * 也是 WASM 故障的主要触发点。这里只做标记，真正导出交给 flushToFile()：
+ * 启动时、每 10 秒的定时器、进程退出时各执行一次（有变更才写）。
+ */
 function saveToFile(): void {
-  if (db) {
-    if (saving) {
-      needsSave = true; // 标记需要重新保存
-      return;
-    }
-    saving = true;
-    needsSave = false;
-    try {
-      const data = db.export();
-      const buffer = Buffer.from(data);
-      if (buffer.length === 0) {
-        console.error('[DB] saveToFile: db.export() 返回空 buffer，跳过写入（保留原文件）');
-        return;
-      }
-      const tmpPath = dbPath + '.tmp';
-      fs.writeFileSync(tmpPath, buffer);
-      const stat = fs.statSync(tmpPath);
-      if (stat.size !== buffer.length) {
-        console.error(`[DB] saveToFile: 写入大小不匹配 expected=${buffer.length} actual=${stat.size}，删除临时文件`);
-        try { fs.unlinkSync(tmpPath); } catch {}
-        return;
-      }
-      fs.renameSync(tmpPath, dbPath);
-      const countResult = db.exec('SELECT COUNT(*) FROM sessions');
-      const currentCount = countResult.length > 0 ? (countResult[0].values[0][0] as number) : 0;
-      console.log(`[DB] saveToFile 成功: ${buffer.length} bytes, ${currentCount} sessions`);
-    } catch (e) {
-      console.error('[DB] saveToFile 失败:', (e as Error).message, '（保留原数据库文件不动）');
-      try { fs.unlinkSync(dbPath + '.tmp'); } catch {}
-    } finally {
-      saving = false;
-      // 如果有待保存的数据，再次保存
-      if (needsSave) {
-        saveToFile();
+  mainDirty = true;
+}
+
+function saveTokenStats(): void {
+  tokenDirty = true;
+}
+
+/**
+ * 真正执行落盘。force=true 时忽略脏标记立即导出（启动/退出时用）。
+ * 导出失败且属于 WASM/句柄损坏时会先自愈，让后续读写恢复。
+ */
+function flushToFile(force = false): void {
+  if (!db || flushing) return;
+  if (!mainDirty && !tokenDirty && !force) return;
+
+  flushing = true;
+  try {
+    if (mainDirty || force) {
+      try {
+        exportMainDb();
+        mainDirty = false;
+      } catch (e) {
+        handleExportFailure(e, '主数据库');
       }
     }
+    if (tokenDirty || force) {
+      try {
+        saveTokenStatsToFile();
+        tokenDirty = false;
+      } catch (e) {
+        handleExportFailure(e, 'Token统计');
+      }
+    }
+  } finally {
+    flushing = false;
   }
 }
+
+/** 落盘失败的统一处理：记录日志 + 必要时自愈（内存态已损坏，本次未落盘的数据无法挽回） */
+function handleExportFailure(error: unknown, label: string): void {
+  const message = (error as Error)?.message || String(error);
+  console.error(`[DB] ${label} 保存失败:`, message, '（保留原数据库文件不动）');
+  try { fs.unlinkSync(dbPath + '.tmp'); } catch {}
+  if (isRecoverableDbError(error)) {
+    recoverDb(message);
+  }
+}
+
+function exportMainDb(): void {
+  if (!db) return;
+  const data = db.export();
+  const buffer = Buffer.from(data);
+  if (buffer.length === 0) {
+    console.error('[DB] saveToFile: db.export() 返回空 buffer，跳过写入（保留原文件）');
+    return;
+  }
+  const tmpPath = dbPath + '.tmp';
+  fs.writeFileSync(tmpPath, buffer);
+  const stat = fs.statSync(tmpPath);
+  if (stat.size !== buffer.length) {
+    console.error(`[DB] saveToFile: 写入大小不匹配 expected=${buffer.length} actual=${stat.size}，删除临时文件`);
+    try { fs.unlinkSync(tmpPath); } catch {}
+    return;
+  }
+  fs.renameSync(tmpPath, dbPath);
+  // 统计信息只是日志用，失败不应影响已成功的落盘
+  let currentCount: number | string = '?';
+  try {
+    const countResult = db.exec('SELECT COUNT(*) FROM sessions');
+    if (countResult.length > 0) currentCount = countResult[0].values[0][0] as number;
+  } catch (_e) { /* 忽略 */ }
+  console.log(`[DB] saveToFile 成功: ${buffer.length} bytes, ${currentCount} sessions`);
+}
+
+// ==================== 自愈实现 ====================
+
+function isRecoverableDbError(error: unknown): boolean {
+  // WebAssembly.RuntimeError（如 memory access out of bounds）按构造器名识别，
+  // 避免在 Node 的类型定义里把 WebAssembly 当值使用
+  if ((error as any)?.constructor?.name === 'RuntimeError') return true;
+  const message = String((error as any)?.message ?? error ?? '');
+  return RECOVERABLE_DB_ERROR_PATTERNS.some((p) => message.includes(p));
+}
+
+type RecoverOutcome = 'recovered' | 'scheduled' | 'blocked';
+
+/**
+ * 从磁盘重建数据库，尝试让进程内的 sql.js 恢复可用。
+ * - 同步路径：用现有 wasm 模块新建连接（句柄失效场景，代价小）
+ * - 异步路径：同步路径无效时重建整个 sql.js 运行时（堆损坏场景）
+ * 受冷却时间与熔断保护，避免反复重建。
+ */
+function recoverDb(reason: string): RecoverOutcome {
+  if (!db || !SqlJsModule) return 'blocked';
+  const now = Date.now();
+  if (now < circuitOpenUntil) return 'blocked';
+  if (recovering || fullReloadPromise) return 'blocked';
+
+  if (now - lastRecoverAt < RECOVER_COOLDOWN_MS) {
+    // 同步重建后很快又出错 → 同步重建无效，升级为运行时重建
+    if (tier1Recoveries >= 2) scheduleFullReload(reason);
+    return 'blocked';
+  }
+
+  lastRecoverAt = now;
+  recovering = true;
+  try {
+    const fresh = new SqlJsModule.Database(fs.readFileSync(dbPath) as any);
+    fresh.exec('SELECT COUNT(*) FROM users'); // 自检：确认能正常查询
+    db = fresh;
+    try {
+      const tsData = fs.existsSync(tokenStatsDbPath) ? fs.readFileSync(tokenStatsDbPath) : null;
+      tokenStatsDb = new SqlJsModule.Database(tsData as any);
+    } catch (_e) {
+      console.warn('[数据库自愈] Token统计库重建失败，将在运行时重建时修复');
+    }
+    tier1Recoveries++;
+    consecutiveRecoverFails = 0;
+    console.error(`[数据库自愈] 已从磁盘重建数据库连接（原因: ${reason}）`);
+    return 'recovered';
+  } catch (error) {
+    consecutiveRecoverFails++;
+    tier1Recoveries = 0;
+    console.error(`[数据库自愈] 同步重建失败(${consecutiveRecoverFails}/${MAX_RECOVER_FAILS}):`, (error as Error).message);
+    if (consecutiveRecoverFails >= MAX_RECOVER_FAILS) {
+      circuitOpenUntil = Date.now() + CIRCUIT_OPEN_MS;
+      console.error(`[数据库自愈] 连续失败 ${consecutiveRecoverFails} 次，熔断 ${CIRCUIT_OPEN_MS / 60000} 分钟，期间不再尝试`);
+    }
+    scheduleFullReload(reason);
+    return 'scheduled';
+  } finally {
+    recovering = false;
+  }
+}
+
+/** 重建 sql.js 运行时（新 wasm 实例）并从磁盘恢复两个数据库，异步执行一次 */
+function scheduleFullReload(reason: string): void {
+  if (fullReloadPromise) return;
+  console.error(`[数据库自愈] 升级为运行时重建（原因: ${reason}）`);
+  fullReloadPromise = (async () => {
+    try {
+      // sql.js 内部用模块级 Promise 缓存 wasm 实例，清掉 require 缓存才能拿到全新的堆
+      const entry = require.resolve('sql.js');
+      delete require.cache[entry];
+      const freshInit = require('sql.js') as typeof initSqlJs;
+      initSqlJsFn = freshInit;
+      const SQL = await freshInit();
+      SqlJsModule = SQL;
+      const data = fs.readFileSync(dbPath);
+      const fresh = new SQL.Database(data as any);
+      fresh.exec('SELECT COUNT(*) FROM users');
+      db = fresh;
+      await initTokenStatsDb(); // 用新模块重建 Token 统计库（含建表）
+      tier1Recoveries = 0;
+      consecutiveRecoverFails = 0;
+      lastRecoverAt = Date.now();
+      console.error('[数据库自愈] sql.js 运行时已重建，数据库恢复可用');
+    } catch (error) {
+      consecutiveRecoverFails++;
+      console.error('[数据库自愈] 运行时重建失败:', (error as Error).message);
+      if (consecutiveRecoverFails >= MAX_RECOVER_FAILS) {
+        circuitOpenUntil = Date.now() + CIRCUIT_OPEN_MS;
+        console.error(`[数据库自愈] 已熔断 ${CIRCUIT_OPEN_MS / 60000} 分钟`);
+      }
+    } finally {
+      fullReloadPromise = null;
+    }
+  })();
+}
+
+/**
+ * 给数据库对象套一层 Proxy：方法调用失败且属于 WASM/句柄损坏时，
+ * 自动自愈并重试一次。这样全项目 300+ 处 db.exec/run/prepare 调用无需改动。
+ */
+function createDbProxy(getter: () => SqlJsDatabase | null): SqlJsDatabase {
+  const RECOVERABLE_METHODS = ['exec', 'run', 'prepare', 'each', 'iterateStatements', 'export'];
+  return new Proxy({} as SqlJsDatabase, {
+    get(_target, prop, _receiver) {
+      const inst = getter();
+      if (!inst) throw new Error('数据库未初始化，请先调用 initDb()');
+      const value = (inst as any)[prop];
+      if (typeof value !== 'function') return value;
+      if (!RECOVERABLE_METHODS.includes(String(prop))) return value.bind(inst);
+      return (...args: unknown[]) => {
+        try {
+          return value.apply(inst, args);
+        } catch (error) {
+          if (!isRecoverableDbError(error)) throw error;
+          const message = (error as Error)?.message || String(error);
+          if (recoverDb(message) !== 'recovered') throw error;
+          const fresh = getter();
+          if (!fresh) throw error;
+          const retry = (fresh as any)[prop];
+          return retry.apply(fresh, args);
+        }
+      };
+    },
+    set(_target, prop, value) {
+      const inst = getter();
+      if (!inst) throw new Error('数据库未初始化，请先调用 initDb()');
+      (inst as any)[prop] = value;
+      return true;
+    },
+    has(_target, prop) {
+      const inst = getter();
+      return inst ? prop in (inst as any) : false;
+    },
+  });
+}
+
+const dbProxy = createDbProxy(() => db);
+const tokenStatsDbProxy = createDbProxy(() => tokenStatsDb);
 
 async function migrateFromJson(): Promise<void> {
   const sessionsFile = path.join(dataDir, 'sessions.json');
@@ -881,7 +1097,8 @@ async function migrateModelsFromConfigFiles(): Promise<void> {
 }
 
 async function initTokenStatsDb(): Promise<void> {
-  const SQL = await initSqlJs();
+  const SQL = await initSqlJsFn();
+  SqlJsModule = SQL;
 
   let data: Buffer | null = null;
   if (fs.existsSync(tokenStatsDbPath)) {
@@ -1049,6 +1266,7 @@ function startDailyBackup(): void {
         console.log(`主数据库已备份到 ${backupPath}`);
       } catch (e) {
         console.error('主数据库备份失败:', e);
+        if (isRecoverableDbError(e)) recoverDb((e as Error).message);
       }
     }
 
@@ -1064,6 +1282,7 @@ function startDailyBackup(): void {
         console.log(`Token统计已备份到 ${backupPath}`);
       } catch (e) {
         console.error('Token统计备份失败:', e);
+        if (isRecoverableDbError(e)) recoverDb((e as Error).message);
       }
     }
 
@@ -1121,18 +1340,14 @@ function getDb(): SqlJsDatabase {
   if (!db) {
     throw new Error('数据库未初始化，请先调用 initDb()');
   }
-  return db;
+  return dbProxy;
 }
 
 function getTokenStatsDb(): SqlJsDatabase {
   if (!tokenStatsDb) {
     throw new Error('Token统计数据库未初始化');
   }
-  return tokenStatsDb;
-}
-
-function saveTokenStats(): void {
-  saveTokenStatsToFile();
+  return tokenStatsDbProxy;
 }
 
 const JWT_SECRET_PATH = path.join(dataDir, 'jwt-secret.json');
@@ -1148,4 +1363,4 @@ function getJwtSecret(): string {
   return secret;
 }
 
-export { initDb, getDb, saveToFile, saveTokenStatsToFile, getTokenStatsDb, saveTokenStats, getJwtSecret };
+export { initDb, getDb, saveToFile, flushToFile, saveTokenStatsToFile, getTokenStatsDb, saveTokenStats, getJwtSecret };

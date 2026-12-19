@@ -51,17 +51,29 @@ export default function userAuth(req: Request, res: Response, next: NextFunction
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.slice(7);
+    let decoded: { userId: string; username: string; role: string } | null = null;
     try {
-      const decoded = jwt.verify(token, getJwtSecret()) as { userId: string; username: string; role: string };
-      const user = getUserFromDb(decoded.userId);
-      if (!user) {
-        return res.status(401).json({ error: '用户不存在或已停用' });
-      }
-      req.user = user;
-      return next();
+      decoded = jwt.verify(token, getJwtSecret()) as { userId: string; username: string; role: string };
     } catch (e) {
       return res.status(401).json({ error: 'Token 已过期或无效' });
     }
+    if (!decoded) {
+      return res.status(401).json({ error: 'Token 已过期或无效' });
+    }
+
+    let user: UserContext | null = null;
+    try {
+      user = getUserFromDb(decoded.userId);
+    } catch (e) {
+      // 数据库异常时返回 503 而非 401：401 会让前端把在线用户当成登录失效而登出
+      console.error('[认证] 查询用户失败:', (e as Error).message);
+      return res.status(503).json({ error: '服务暂时不可用，请稍后重试' });
+    }
+    if (!user) {
+      return res.status(401).json({ error: '用户不存在或已停用' });
+    }
+    req.user = user;
+    return next();
   }
 
   return res.status(401).json({ error: '未授权' });

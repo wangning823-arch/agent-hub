@@ -37,7 +37,7 @@ import LoopEngine from './loop-engine';
 import LoopScheduler from './loop-scheduler';
 import LoopStore from './loop-store';
 import wsHandler from './websocket/handler';
-import { initDb, getDb, saveToFile, saveTokenStatsToFile } from './db';
+import { initDb, getDb, flushToFile } from './db';
 import promptTemplatesRouter from './routes/prompt-templates';
 import designSpecsRouter from './routes/design-specs';
 import beautifyRouter from './routes/beautify';
@@ -76,10 +76,10 @@ let sessionManager!: SessionManager;
 async function initApp(): Promise<void> {
   await initDb();
 
-  // 每 10 秒自动保存数据库到磁盘，防止 OOM 崩溃导致数据丢失
+  // 每 10 秒把有变更的数据库落盘（saveToFile 只标记脏，这里统一导出），
+  // 防止进程被杀/OOM 时丢失数据，同时避免高频整库重写
   setInterval(() => {
-    try { saveToFile(); } catch (e) { console.error('[DB] 主数据库保存失败:', e); }
-    try { saveTokenStatsToFile(); } catch (e) { console.error('[DB] Token统计保存失败:', e); }
+    try { flushToFile(); } catch (e) { console.error('[DB] 数据库保存失败:', e); }
   }, 10000);
 
   // 模型缓存 TTL 很短（1 分钟），请求时会自动重新读取 CLI，这里只需预加载一次
@@ -489,21 +489,20 @@ app.get('*', (req: Request, res: Response, next: NextFunction) => {
 
   process.on('SIGINT', async () => {
     console.log('\n正在关闭...');
-    try { saveToFile(); } catch (e) { console.error('[DB] 关闭时保存失败:', e); }
-    try { saveTokenStatsToFile(); } catch (e) { console.error('[DB] 关闭时保存Token统计失败:', e); }
     if (sessionManager) {
       sessionManager.saveData();
     }
+    // saveData 只会标记脏，退出前必须强制落盘一次
+    try { flushToFile(true); } catch (e) { console.error('[DB] 关闭时保存失败:', e); }
     process.exit(0);
   });
 
   process.on('SIGTERM', async () => {
     console.log('\n收到 SIGTERM，正在关闭...');
-    try { saveToFile(); } catch (e) { console.error('[DB] SIGTERM保存失败:', e); }
-    try { saveTokenStatsToFile(); } catch (e) { console.error('[DB] SIGTERM保存Token统计失败:', e); }
     if (sessionManager) {
       sessionManager.saveData();
     }
+    try { flushToFile(true); } catch (e) { console.error('[DB] SIGTERM保存失败:', e); }
     process.exit(0);
   });
 })();

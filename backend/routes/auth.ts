@@ -136,7 +136,8 @@ router.post('/register', (req: Request, res: Response) => {
     if (error.message?.includes('UNIQUE constraint')) {
       return res.status(409).json({ error: '用户名已存在' });
     }
-    res.status(500).json({ error: error.message });
+    console.error('[用户注册] 失败:', error);
+    res.status(500).json({ error: '注册失败，请稍后重试' });
   }
 });
 
@@ -169,7 +170,9 @@ router.post('/login', (req: Request, res: Response) => {
       ...tokens,
     });
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    // 底层异常（如 sql.js WASM 错误）只进日志，不透传给前端
+    console.error('[用户登录] 失败:', error);
+    res.status(500).json({ error: '服务暂时不可用，请稍后重试' });
   }
 });
 
@@ -262,7 +265,8 @@ router.put('/password', (req: Request, res: Response) => {
 
     res.json({ success: true, message: '密码已更新' });
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    console.error('[修改密码] 失败:', error);
+    res.status(500).json({ error: '密码修改失败，请稍后重试' });
   }
 });
 
@@ -287,7 +291,8 @@ router.patch('/me/preferences', (req: Request, res: Response) => {
     saveToFile();
     res.json({ success: true, preferences });
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    console.error('[用户偏好] 保存失败:', error);
+    res.status(500).json({ error: '保存失败，请稍后重试' });
   }
 });
 
