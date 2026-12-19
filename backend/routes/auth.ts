@@ -170,7 +170,7 @@ router.post('/login', (req: Request, res: Response) => {
       ...tokens,
     });
   } catch (error: any) {
-    // 底层异常（如 sql.js WASM 错误）只进日志，不透传给前端
+    // 底层异常（如 SQLite 驱动错误）只进日志，不透传给前端
     console.error('[用户登录] 失败:', error);
     res.status(500).json({ error: '服务暂时不可用，请稍后重试' });
   }

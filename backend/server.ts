@@ -37,7 +37,7 @@ import LoopEngine from './loop-engine';
 import LoopScheduler from './loop-scheduler';
 import LoopStore from './loop-store';
 import wsHandler from './websocket/handler';
-import { initDb, getDb, flushToFile } from './db';
+import { initDb, getDb, closeDatabases } from './db';
 import promptTemplatesRouter from './routes/prompt-templates';
 import designSpecsRouter from './routes/design-specs';
 import beautifyRouter from './routes/beautify';
@@ -76,11 +76,7 @@ let sessionManager!: SessionManager;
 async function initApp(): Promise<void> {
   await initDb();
 
-  // 每 10 秒把有变更的数据库落盘（saveToFile 只标记脏，这里统一导出），
-  // 防止进程被杀/OOM 时丢失数据，同时避免高频整库重写
-  setInterval(() => {
-    try { flushToFile(); } catch (e) { console.error('[DB] 数据库保存失败:', e); }
-  }, 10000);
+  // 数据库由 node:sqlite 直接写入文件，语句提交即落盘，无需定时导出
 
   // 模型缓存 TTL 很短（1 分钟），请求时会自动重新读取 CLI，这里只需预加载一次
   try {
@@ -492,8 +488,8 @@ app.get('*', (req: Request, res: Response, next: NextFunction) => {
     if (sessionManager) {
       sessionManager.saveData();
     }
-    // saveData 只会标记脏，退出前必须强制落盘一次
-    try { flushToFile(true); } catch (e) { console.error('[DB] 关闭时保存失败:', e); }
+    // 写入已随语句直接落盘，这里只需关闭连接、释放文件锁
+    try { closeDatabases(); } catch (e) { console.error('[DB] 关闭数据库失败:', e); }
     process.exit(0);
   });
 
@@ -502,7 +498,7 @@ app.get('*', (req: Request, res: Response, next: NextFunction) => {
     if (sessionManager) {
       sessionManager.saveData();
     }
-    try { flushToFile(true); } catch (e) { console.error('[DB] SIGTERM保存失败:', e); }
+    try { closeDatabases(); } catch (e) { console.error('[DB] SIGTERM 关闭数据库失败:', e); }
     process.exit(0);
   });
 })();

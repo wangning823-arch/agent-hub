@@ -1,7 +1,14 @@
 /**
- * 数据库模块 - 使用 sql.js 管理 SQLite 数据库
+ * 数据库模块 - 使用 Node 内置的 node:sqlite 管理 SQLite 数据库
+ *
+ * 历史背景：早期使用 sql.js（SQLite 编译成 WASM）。WASM 堆一旦损坏，进程内所有 SQL
+ * 都会抛 "memory access out of bounds"，只能重启进程恢复（历史上反复出现，单次进程
+ * 曾产生 6 万+ 条错误日志）。改为原生 SQLite 后：
+ *   - 语句提交即写入文件，不再有 export() 整库重写（原来每次 18MB）
+ *   - 没有 WASM，也就没有内存越界这一类故障
+ * 为避免改动全项目 300+ 处 sql.js 风格调用，这里保留同名 API 的薄适配层。
  */
-import initSqlJs, { Database as SqlJsDatabase } from 'sql.js';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 import * as path from 'path';
 import * as fs from 'fs';
 import crypto from 'crypto';
@@ -15,45 +22,197 @@ if (!fs.existsSync(dataDir)) {
 const dbPath: string = path.join(dataDir, 'agent-hub.db');
 const tokenStatsDbPath: string = path.join(dataDir, 'token-stats.db');
 
-let db: SqlJsDatabase | null = null;
-let tokenStatsDb: SqlJsDatabase | null = null;
-let flushing = false; // 防止 flushToFile 重入（.tmp 文件竞争）
+// ==================== sql.js 兼容适配层 ====================
 
-// 落盘脏标记：saveToFile()/saveTokenStats() 只标记，真正导出由 flushToFile() 统一执行
-let mainDirty = false;
-let tokenDirty = false;
+/** 与 sql.js exec() 一致：每个产生结果集的语句对应一项 */
+interface QueryExecResult {
+  columns: string[];
+  values: unknown[][];
+}
 
-// ========== 数据库自愈（sql.js WASM/句柄损坏时自动重载）==========
-// 背景：sql.js 的 export() 是 close→读文件→reopen，一旦中途失败就会留下悬空句柄，
-// 之后所有 db.exec()/db.export() 都会抛 memory access out of bounds 等 WASM 错误。
-// 这里用“从磁盘重建连接”自愈，并用冷却/熔断防止反复重建。
-let SqlJsModule: any = null; // initSqlJs() 返回的模块，自愈时同步重建用
-let initSqlJsFn: typeof initSqlJs = initSqlJs; // 运行时重建后会被替换成新的模块入口
+/**
+ * 参数归一化：sql.js 允许绑定 boolean（存成 1/0），node:sqlite 只接受
+ * number/string/null/bits 等，这里统一转换以保持行为一致。
+ */
+function toSqlParams(params: readonly unknown[]): unknown[] {
+  return params.map((p) => (typeof p === 'boolean' ? (p ? 1 : 0) : p));
+}
+
+/** 与 sql.js Statement 一致的子集：bind/step/get/reset/free + 常用透传 */
+class CompatStatement {
+  private readonly real: StatementSync;
+  private pendingParams: unknown[] | null = null;
+  private iterator: Iterator<unknown> | null = null;
+  private currentRow: unknown[] | null = null;
+  private closed = false;
+
+  constructor(real: StatementSync) {
+    this.real = real;
+    // sql.js 的 step()/get() 返回按列顺序的数组，node:sqlite 默认返回对象
+    real.setReturnArrays(true);
+  }
+
+  /** 绑定参数，供后续 step() 使用 */
+  bind(params: unknown[]): boolean {
+    this.pendingParams = toSqlParams(params);
+    return true;
+  }
+
+  /** 前进一行；没有更多行时返回 false */
+  step(): boolean {
+    if (this.closed) return false;
+    if (!this.iterator) {
+      const params = this.pendingParams ?? [];
+      this.pendingParams = null;
+      this.iterator = this.real.iterate(...(params as never[])) as unknown as Iterator<unknown>;
+    }
+    const next = this.iterator.next();
+    if (next.done) {
+      this.currentRow = null;
+      return false;
+    }
+    this.currentRow = next.value as unknown[];
+    return true;
+  }
+
+  /** 当前行的值（按列顺序）；没有当前行时返回 undefined */
+  get(params?: unknown[]): unknown[] | undefined {
+    if (params) {
+      this.bind(params);
+      if (!this.step()) return undefined;
+    }
+    return this.currentRow ?? undefined;
+  }
+
+  /** 回到开头重新迭代 */
+  reset(): void {
+    this.iterator = null;
+    this.currentRow = null;
+  }
+
+  /** 释放语句（node:sqlite 未暴露显式 close，置空后交给 GC） */
+  free(): boolean {
+    this.closed = true;
+    this.iterator = null;
+    this.pendingParams = null;
+    this.currentRow = null;
+    return true;
+  }
+
+  // ---- 以下直接透传给底层语句 ----
+  all(...params: unknown[]): unknown[][] {
+    return this.real.all(...(toSqlParams(params) as never[])) as unknown as unknown[][];
+  }
+
+  run(...params: unknown[]): unknown {
+    return this.real.run(...(toSqlParams(params) as never[]));
+  }
+
+  columns() {
+    return this.real.columns();
+  }
+}
+
+/** 与 sql.js Database 一致的子集：exec/run/prepare/export/close */
+class CompatDatabase {
+  private readonly handle: DatabaseSync;
+
+  constructor(file: string) {
+    this.handle = new DatabaseSync(file);
+  }
+
+  /**
+   * 与 sql.js exec() 语义一致：执行 SQL（支持多条语句），
+   * 返回每个产生结果集的语句的 { columns, values }；没有结果集时返回 []。
+   */
+  exec(sql: string, params?: unknown[]): QueryExecResult[] {
+    if (params && params.length > 0) {
+      const args = toSqlParams(params) as never[];
+      const stmt = this.handle.prepare(sql);
+      const columns = stmt.columns();
+      if (columns.length === 0) {
+        stmt.run(...args);
+        return [];
+      }
+      stmt.setReturnArrays(true);
+      return [{ columns: columns.map((c) => c.name), values: stmt.all(...args) as unknown as unknown[][] }];
+    }
+
+    // 无参数：第一条语句若产生结果集就直接取（常见查询只需编译一次）；
+    // 否则交给 exec 统一执行——它支持一条 SQL 里包含多条语句（建表/迁移脚本）。
+    try {
+      const stmt = this.handle.prepare(sql);
+      const columns = stmt.columns();
+      if (columns.length > 0) {
+        stmt.setReturnArrays(true);
+        return [{ columns: columns.map((c) => c.name), values: stmt.all() as unknown as unknown[][] }];
+      }
+    } catch (_e) {
+      // 语法错误等统一交给下面的 exec 抛出，保证报错信息一致
+    }
+    this.handle.exec(sql);
+    return [];
+  }
+
+  /** 执行写语句，返回影响行数（sql.js 的 run 返回 void，这里额外返回 changes 供调用方使用） */
+  run(sql: string, params?: unknown[]): { changes: number; lastInsertRowid: number | bigint } {
+    const stmt = this.handle.prepare(sql);
+    const result = params && params.length > 0
+      ? stmt.run(...(toSqlParams(params) as never[]))
+      : stmt.run();
+    return { changes: Number(result.changes), lastInsertRowid: result.lastInsertRowid };
+  }
+
+  prepare(sql: string): CompatStatement {
+    return new CompatStatement(this.handle.prepare(sql));
+  }
+
+  /** 导出整个数据库的字节快照（仅备份用；日常写入由 SQLite 直接落盘） */
+  export(): Uint8Array {
+    return (this.handle as unknown as { serialize(): Uint8Array }).serialize();
+  }
+
+  close(): void {
+    if (this.handle.isOpen) this.handle.close();
+  }
+}
+
+function closeQuietly(target: CompatDatabase | null): void {
+  if (!target) return;
+  try {
+    target.close();
+  } catch (_e) {
+    /* 已关闭或句柄异常，忽略 */
+  }
+}
+
+let db: CompatDatabase | null = null;
+let tokenStatsDb: CompatDatabase | null = null;
+
+// ========== 数据库自愈（文件级故障时自动重开连接）==========
+// 原生 SQLite 下语句失败通常是文件/句柄层面的问题（磁盘、句柄失效），
+// 重新打开文件即可恢复；用冷却与熔断避免反复重开。
 let recovering = false;
 let lastRecoverAt = 0;
-let tier1Recoveries = 0; // 连续同步重建成功次数：≥2 仍出错说明同步重建无效，升级为运行时重建
 let consecutiveRecoverFails = 0;
 let circuitOpenUntil = 0; // 熔断截止时间戳
-let fullReloadPromise: Promise<void> | null = null;
 
-const RECOVER_COOLDOWN_MS = 30_000; // 两次重建之间的最小间隔
+const RECOVER_COOLDOWN_MS = 30_000; // 两次重开之间的最小间隔
 const MAX_RECOVER_FAILS = 3; // 连续失败达到该次数后熔断
 const CIRCUIT_OPEN_MS = 5 * 60_000; // 熔断时长
 
 // 只有这一类错误才触发自愈；普通 SQL 错误（no such table / UNIQUE constraint 等）不触发
 const RECOVERABLE_DB_ERROR_PATTERNS = [
-  'memory access out of bounds',
-  'function signature mismatch',
-  'table index is out of bounds',
-  'bad parameter or other API misuse',
+  'file is not a database',
+  'database disk image is malformed',
+  'database corruption',
+  'disk I/O error',
+  'unable to open database file',
+  'attempt to write a readonly database',
   'out of memory',
-  'unreachable',
-  'divide by zero',
-  'integer overflow',
-  'invalid conversion to integer',
 ];
 
-async function recoverFromBackup(SQL: any): Promise<boolean> {
+async function recoverFromBackup(): Promise<boolean> {
   const backupDir = path.join(dataDir, 'backups');
   if (!fs.existsSync(backupDir)) return false;
 
@@ -65,21 +224,36 @@ async function recoverFromBackup(SQL: any): Promise<boolean> {
 
   for (const file of files) {
     const backupPath = path.join(backupDir, file);
+    let test: CompatDatabase | null = null;
     try {
-      const backupData = fs.readFileSync(backupPath);
-      const testDb = new SQL.Database(backupData);
-      const result = testDb.exec('SELECT COUNT(*) FROM users');
+      // 先确认备份本身可读且有用户数据
+      test = new CompatDatabase(backupPath);
+      const result = test.exec('SELECT COUNT(*) FROM users');
       const count = result.length > 0 ? (result[0].values[0][0] as number) : 0;
-      if (count > 0) {
-        console.log(`[数据库恢复] 从备份 ${file} 恢复成功，用户数: ${count}`);
-        db = testDb;
-        // 用恢复的数据覆盖损坏的文件
-        flushToFile(true);
-        return true;
+      test.close();
+      test = null;
+      if (count === 0) continue;
+
+      // 用备份覆盖主库：先换出旧文件（保留现场），再原子替换
+      closeQuietly(db);
+      db = null;
+      if (fs.existsSync(dbPath)) {
+        const quarantine = `${dbPath}.corrupt-${Date.now()}`;
+        try {
+          fs.renameSync(dbPath, quarantine);
+          console.warn(`[数据库恢复] 原数据库已保留为 ${quarantine}`);
+        } catch (_e) { /* 保留失败不阻断恢复 */ }
       }
-      testDb.close();
+      const restoreTmp = dbPath + '.restore';
+      fs.copyFileSync(backupPath, restoreTmp);
+      fs.renameSync(restoreTmp, dbPath);
+      db = new CompatDatabase(dbPath);
+      db.exec('SELECT COUNT(*) FROM users');
+      console.log(`[数据库恢复] 从备份 ${file} 恢复成功，用户数: ${count}`);
+      return true;
     } catch (e) {
-      console.warn(`[数据库恢复] 备份 ${file} 也已损坏:`, (e as Error).message);
+      closeQuietly(test);
+      console.warn(`[数据库恢复] 备份 ${file} 不可用:`, (e as Error).message);
     }
   }
   return false;
@@ -89,7 +263,7 @@ const DEFAULT_ADMIN_USERNAME = 'admin';
 const DEFAULT_ADMIN_PASSWORD = 'admin2026';
 
 // 全新部署（无任何用户）时创建内置管理员，便于 clone 后直接登录
-function seedDefaultAdmin(_db: SqlJsDatabase): void {
+function seedDefaultAdmin(_db: CompatDatabase): void {
   try {
     const result = _db.exec('SELECT COUNT(*) FROM users');
     const count = result.length > 0 ? (result[0].values[0][0] as number) : 0;
@@ -122,43 +296,48 @@ function seedDefaultAdmin(_db: SqlJsDatabase): void {
   }
 }
 
-async function initDb(): Promise<SqlJsDatabase> {
-  const SQL = await initSqlJsFn();
-  SqlJsModule = SQL;
-
-  let data: Buffer | null = null;
-  if (fs.existsSync(dbPath)) {
-    data = fs.readFileSync(dbPath);
-  }
-
-  // 尝试加载数据库，如果损坏则从备份恢复
-  try {
-    db = new SQL.Database(data as any);
-  } catch (e) {
-    console.error('[数据库] 加载数据库文件失败，尝试从备份恢复:', (e as Error).message);
-    db = null;
-  }
-
-  // 检查数据库是否有效（users 表是否有数据）
-  if (db) {
+async function initDb(): Promise<CompatDatabase> {
+  // 清理上一次异常退出可能留下的临时文件
+  for (const tmp of [dbPath + '.tmp', dbPath + '.restore', tokenStatsDbPath + '.tmp']) {
     try {
-      const result = db.exec('SELECT COUNT(*) FROM users');
-      const count = result.length > 0 ? (result[0].values[0][0] as number) : 0;
-      if (count === 0) {
-        // users 表为空，可能数据库被重建了，尝试从备份恢复
-        console.warn('[数据库] users 表为空，尝试从备份恢复...');
-        const recovered = await recoverFromBackup(SQL);
-        if (!recovered) {
-          console.warn('[数据库] 无可用备份，将使用空数据库');
-        }
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch (_e) { /* 忽略 */ }
+  }
+
+  // 打开主数据库（文件不存在时由 SQLite 直接创建）
+  try {
+    db = new CompatDatabase(dbPath);
+    const result = db.exec('SELECT COUNT(*) FROM users');
+    const count = result.length > 0 ? (result[0].values[0][0] as number) : 0;
+    if (count === 0) {
+      // users 表为空，可能数据库被重建了，尝试从备份恢复
+      console.warn('[数据库] users 表为空，尝试从备份恢复...');
+      const recovered = await recoverFromBackup();
+      if (!recovered) {
+        console.warn('[数据库] 无可用备份，将使用空数据库');
       }
-    } catch (e) {
-      // users 表不存在，数据库可能损坏
-      console.error('[数据库] 无法读取 users 表:', (e as Error).message);
+    }
+  } catch (e) {
+    const message = (e as Error).message || String(e);
+    if (message.includes('no such table')) {
+      // 全新文件或尚未建表：保持连接，交给下面的建表流程
+      console.log('[数据库] 未发现 users 表，将初始化数据库结构');
+    } else {
+      // 文件损坏：先尝试从备份恢复
+      console.error('[数据库] 打开或读取数据库失败，尝试从备份恢复:', message);
+      closeQuietly(db);
       db = null;
-      const recovered = await recoverFromBackup(SQL);
+      const recovered = await recoverFromBackup();
       if (!recovered) {
         console.warn('[数据库] 无可用备份，将创建新数据库');
+        // 损坏的文件必须先移开，否则新建的库无法写入
+        if (fs.existsSync(dbPath)) {
+          const quarantine = `${dbPath}.corrupt-${Date.now()}`;
+          try {
+            fs.renameSync(dbPath, quarantine);
+            console.warn(`[数据库] 原数据库已保留为 ${quarantine}`);
+          } catch (_e) { /* 保留失败则直接覆盖 */ }
+        }
       }
     }
   }
@@ -166,10 +345,10 @@ async function initDb(): Promise<SqlJsDatabase> {
   // db 已初始化，以下所有 db 使用都是安全的
   if (!db) {
     console.warn('[数据库] 无可用数据库，创建新数据库...');
-    db = new SQL.Database();
+    db = new CompatDatabase(dbPath);
   }
   // 用局部变量遮蔽外层 nullable db，消除后续 TS18047 错误
-  const _db: SqlJsDatabase = db;
+  const _db: CompatDatabase = db;
 
   _db.run(`
     CREATE TABLE IF NOT EXISTS sessions (
@@ -616,7 +795,6 @@ async function initDb(): Promise<SqlJsDatabase> {
   await migrateFromJson();
   await migrateProjectsFromJson();
   await migrateModelsFromConfigFiles();
-  flushToFile(true);
 
   // 启动验证：检查关键表是否存在且可读
   try {
@@ -637,191 +815,98 @@ async function initDb(): Promise<SqlJsDatabase> {
 }
 
 /**
- * 请求落盘（只标记脏，不立即导出）。
+ * 以下三个函数是历史遗留的落盘入口，现均为无操作。
  *
- * sql.js 的 export() 是 close→读文件→reopen，并把整个数据库文件重写一遍；
- * 本项目里它曾被高频调用（单次进程启动 6 万+ 次，每次 18MB），既是大量磁盘写入，
- * 也是 WASM 故障的主要触发点。这里只做标记，真正导出交给 flushToFile()：
- * 启动时、每 10 秒的定时器、进程退出时各执行一次（有变更才写）。
+ * 原先使用 sql.js 时，数据只存在于内存，必须由这些函数把整库 export() 到磁盘
+ * （每次 18MB 重写，曾被高频调用到单次进程 6 万+ 次，是 WASM 故障的主要诱因）。
+ * 改用 node:sqlite 后语句提交即写入文件，已经没有“导出”这一步，
+ * 保留函数名只是为了不动全项目 80+ 处调用点。
  */
 function saveToFile(): void {
-  mainDirty = true;
+  /* 无需操作：写入已随语句落盘 */
 }
 
 function saveTokenStats(): void {
-  tokenDirty = true;
+  /* 无需操作：写入已随语句落盘 */
 }
 
-/**
- * 真正执行落盘。force=true 时忽略脏标记立即导出（启动/退出时用）。
- * 导出失败且属于 WASM/句柄损坏时会先自愈，让后续读写恢复。
- */
-function flushToFile(force = false): void {
-  if (!db || flushing) return;
-  if (!mainDirty && !tokenDirty && !force) return;
-
-  flushing = true;
-  try {
-    if (mainDirty || force) {
-      try {
-        exportMainDb();
-        mainDirty = false;
-      } catch (e) {
-        handleExportFailure(e, '主数据库');
-      }
-    }
-    if (tokenDirty || force) {
-      try {
-        saveTokenStatsToFile();
-        tokenDirty = false;
-      } catch (e) {
-        handleExportFailure(e, 'Token统计');
-      }
-    }
-  } finally {
-    flushing = false;
-  }
+function saveTokenStatsToFile(): void {
+  /* 无需操作：写入已随语句落盘 */
 }
 
-/** 落盘失败的统一处理：记录日志 + 必要时自愈（内存态已损坏，本次未落盘的数据无法挽回） */
-function handleExportFailure(error: unknown, label: string): void {
-  const message = (error as Error)?.message || String(error);
-  console.error(`[DB] ${label} 保存失败:`, message, '（保留原数据库文件不动）');
-  try { fs.unlinkSync(dbPath + '.tmp'); } catch {}
-  if (isRecoverableDbError(error)) {
-    recoverDb(message);
-  }
+/** 兼容旧接口：见 saveToFile() 说明；force 参数已无意义 */
+function flushToFile(_force = false): void {
+  /* 无需操作：写入已随语句落盘 */
 }
 
-function exportMainDb(): void {
-  if (!db) return;
-  const data = db.export();
-  const buffer = Buffer.from(data);
-  if (buffer.length === 0) {
-    console.error('[DB] saveToFile: db.export() 返回空 buffer，跳过写入（保留原文件）');
-    return;
-  }
-  const tmpPath = dbPath + '.tmp';
-  fs.writeFileSync(tmpPath, buffer);
-  const stat = fs.statSync(tmpPath);
-  if (stat.size !== buffer.length) {
-    console.error(`[DB] saveToFile: 写入大小不匹配 expected=${buffer.length} actual=${stat.size}，删除临时文件`);
-    try { fs.unlinkSync(tmpPath); } catch {}
-    return;
-  }
-  fs.renameSync(tmpPath, dbPath);
-  // 统计信息只是日志用，失败不应影响已成功的落盘
-  let currentCount: number | string = '?';
-  try {
-    const countResult = db.exec('SELECT COUNT(*) FROM sessions');
-    if (countResult.length > 0) currentCount = countResult[0].values[0][0] as number;
-  } catch (_e) { /* 忽略 */ }
-  console.log(`[DB] saveToFile 成功: ${buffer.length} bytes, ${currentCount} sessions`);
+/** 进程退出前调用：关闭数据库连接，释放文件锁 */
+function closeDatabases(): void {
+  closeQuietly(tokenStatsDb);
+  tokenStatsDb = null;
+  closeQuietly(db);
+  db = null;
 }
 
 // ==================== 自愈实现 ====================
 
 function isRecoverableDbError(error: unknown): boolean {
-  // WebAssembly.RuntimeError（如 memory access out of bounds）按构造器名识别，
-  // 避免在 Node 的类型定义里把 WebAssembly 当值使用
-  if ((error as any)?.constructor?.name === 'RuntimeError') return true;
   const message = String((error as any)?.message ?? error ?? '');
   return RECOVERABLE_DB_ERROR_PATTERNS.some((p) => message.includes(p));
 }
 
-type RecoverOutcome = 'recovered' | 'scheduled' | 'blocked';
+type RecoverOutcome = 'recovered' | 'failed' | 'blocked';
 
 /**
- * 从磁盘重建数据库，尝试让进程内的 sql.js 恢复可用。
- * - 同步路径：用现有 wasm 模块新建连接（句柄失效场景，代价小）
- * - 异步路径：同步路径无效时重建整个 sql.js 运行时（堆损坏场景）
- * 受冷却时间与熔断保护，避免反复重建。
+ * 重新打开数据库文件，尝试让连接恢复可用。
+ * 原生 SQLite 下重开同一文件即可换掉失效的句柄；受冷却时间与熔断保护，避免反复重开。
  */
 function recoverDb(reason: string): RecoverOutcome {
-  if (!db || !SqlJsModule) return 'blocked';
+  if (!db) return 'blocked';
   const now = Date.now();
   if (now < circuitOpenUntil) return 'blocked';
-  if (recovering || fullReloadPromise) return 'blocked';
-
-  if (now - lastRecoverAt < RECOVER_COOLDOWN_MS) {
-    // 同步重建后很快又出错 → 同步重建无效，升级为运行时重建
-    if (tier1Recoveries >= 2) scheduleFullReload(reason);
-    return 'blocked';
-  }
+  if (recovering) return 'blocked';
+  if (now - lastRecoverAt < RECOVER_COOLDOWN_MS) return 'blocked';
 
   lastRecoverAt = now;
   recovering = true;
+  let fresh: CompatDatabase | null = null;
   try {
-    const fresh = new SqlJsModule.Database(fs.readFileSync(dbPath) as any);
+    fresh = new CompatDatabase(dbPath);
     fresh.exec('SELECT COUNT(*) FROM users'); // 自检：确认能正常查询
+    closeQuietly(db);
     db = fresh;
+    fresh = null;
+    // Token 统计库一并重开（失败不影响主库）
     try {
-      const tsData = fs.existsSync(tokenStatsDbPath) ? fs.readFileSync(tokenStatsDbPath) : null;
-      tokenStatsDb = new SqlJsModule.Database(tsData as any);
-    } catch (_e) {
-      console.warn('[数据库自愈] Token统计库重建失败，将在运行时重建时修复');
+      tokenStatsDb = openTokenStatsDatabase();
+    } catch (e) {
+      console.error('[数据库自愈] Token统计库重新打开失败:', (e as Error).message);
     }
-    tier1Recoveries++;
     consecutiveRecoverFails = 0;
-    console.error(`[数据库自愈] 已从磁盘重建数据库连接（原因: ${reason}）`);
+    console.error(`[数据库自愈] 已重新打开数据库文件（原因: ${reason}）`);
     return 'recovered';
   } catch (error) {
+    closeQuietly(fresh);
     consecutiveRecoverFails++;
-    tier1Recoveries = 0;
-    console.error(`[数据库自愈] 同步重建失败(${consecutiveRecoverFails}/${MAX_RECOVER_FAILS}):`, (error as Error).message);
+    console.error(`[数据库自愈] 重新打开失败(${consecutiveRecoverFails}/${MAX_RECOVER_FAILS}):`, (error as Error).message);
     if (consecutiveRecoverFails >= MAX_RECOVER_FAILS) {
       circuitOpenUntil = Date.now() + CIRCUIT_OPEN_MS;
       console.error(`[数据库自愈] 连续失败 ${consecutiveRecoverFails} 次，熔断 ${CIRCUIT_OPEN_MS / 60000} 分钟，期间不再尝试`);
+      console.error('[数据库自愈] 请检查 data/ 下的数据库文件，必要时从 backups/ 恢复');
     }
-    scheduleFullReload(reason);
-    return 'scheduled';
+    return 'failed';
   } finally {
     recovering = false;
   }
 }
 
-/** 重建 sql.js 运行时（新 wasm 实例）并从磁盘恢复两个数据库，异步执行一次 */
-function scheduleFullReload(reason: string): void {
-  if (fullReloadPromise) return;
-  console.error(`[数据库自愈] 升级为运行时重建（原因: ${reason}）`);
-  fullReloadPromise = (async () => {
-    try {
-      // sql.js 内部用模块级 Promise 缓存 wasm 实例，清掉 require 缓存才能拿到全新的堆
-      const entry = require.resolve('sql.js');
-      delete require.cache[entry];
-      const freshInit = require('sql.js') as typeof initSqlJs;
-      initSqlJsFn = freshInit;
-      const SQL = await freshInit();
-      SqlJsModule = SQL;
-      const data = fs.readFileSync(dbPath);
-      const fresh = new SQL.Database(data as any);
-      fresh.exec('SELECT COUNT(*) FROM users');
-      db = fresh;
-      await initTokenStatsDb(); // 用新模块重建 Token 统计库（含建表）
-      tier1Recoveries = 0;
-      consecutiveRecoverFails = 0;
-      lastRecoverAt = Date.now();
-      console.error('[数据库自愈] sql.js 运行时已重建，数据库恢复可用');
-    } catch (error) {
-      consecutiveRecoverFails++;
-      console.error('[数据库自愈] 运行时重建失败:', (error as Error).message);
-      if (consecutiveRecoverFails >= MAX_RECOVER_FAILS) {
-        circuitOpenUntil = Date.now() + CIRCUIT_OPEN_MS;
-        console.error(`[数据库自愈] 已熔断 ${CIRCUIT_OPEN_MS / 60000} 分钟`);
-      }
-    } finally {
-      fullReloadPromise = null;
-    }
-  })();
-}
-
 /**
- * 给数据库对象套一层 Proxy：方法调用失败且属于 WASM/句柄损坏时，
- * 自动自愈并重试一次。这样全项目 300+ 处 db.exec/run/prepare 调用无需改动。
+ * 给数据库对象套一层 Proxy：方法调用失败且属于文件级故障时，
+ * 自动重开数据库并重试一次。这样全项目 300+ 处 db.exec/run/prepare 调用无需改动。
  */
-function createDbProxy(getter: () => SqlJsDatabase | null): SqlJsDatabase {
-  const RECOVERABLE_METHODS = ['exec', 'run', 'prepare', 'each', 'iterateStatements', 'export'];
-  return new Proxy({} as SqlJsDatabase, {
+function createDbProxy(getter: () => CompatDatabase | null): CompatDatabase {
+  const RECOVERABLE_METHODS = ['exec', 'run', 'prepare', 'export'];
+  return new Proxy({} as CompatDatabase, {
     get(_target, prop, _receiver) {
       const inst = getter();
       if (!inst) throw new Error('数据库未初始化，请先调用 initDb()');
@@ -1096,18 +1181,20 @@ async function migrateModelsFromConfigFiles(): Promise<void> {
   }
 }
 
-async function initTokenStatsDb(): Promise<void> {
-  const SQL = await initSqlJsFn();
-  SqlJsModule = SQL;
-
-  let data: Buffer | null = null;
-  if (fs.existsSync(tokenStatsDbPath)) {
-    data = fs.readFileSync(tokenStatsDbPath);
+/** 打开 Token 统计库并确保表结构存在（启动与自愈共用） */
+function openTokenStatsDatabase(): CompatDatabase {
+  const d = new CompatDatabase(tokenStatsDbPath);
+  try {
+    ensureTokenStatsSchema(d);
+    return d;
+  } catch (e) {
+    closeQuietly(d);
+    throw e;
   }
+}
 
-  tokenStatsDb = new SQL.Database(data as any);
-
-  tokenStatsDb.run(`
+function ensureTokenStatsSchema(d: CompatDatabase): void {
+  d.run(`
     CREATE TABLE IF NOT EXISTS token_stats (
       session_id TEXT PRIMARY KEY,
       total_input_tokens INTEGER DEFAULT 0,
@@ -1120,7 +1207,7 @@ async function initTokenStatsDb(): Promise<void> {
     )
   `);
 
-  tokenStatsDb.run(`
+  d.run(`
     CREATE TABLE IF NOT EXISTS token_history (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       session_id TEXT NOT NULL,
@@ -1132,32 +1219,36 @@ async function initTokenStatsDb(): Promise<void> {
     )
   `);
 
-  tokenStatsDb.run(`CREATE INDEX IF NOT EXISTS idx_token_history_session_id ON token_history(session_id)`);
+  d.run(`CREATE INDEX IF NOT EXISTS idx_token_history_session_id ON token_history(session_id)`);
 
   // 给 token_stats 和 token_history 表添加 user_id 列
   try {
-    const tsCols = tokenStatsDb!.exec("PRAGMA table_info(token_stats)");
+    const tsCols = d.exec("PRAGMA table_info(token_stats)");
     if (tsCols.length > 0) {
       const tsColNames = tsCols[0].values.map((row: any[]) => row[1]);
       if (!tsColNames.includes('user_id')) {
-        tokenStatsDb!.run('ALTER TABLE token_stats ADD COLUMN user_id TEXT DEFAULT NULL');
-        tokenStatsDb!.run('CREATE INDEX IF NOT EXISTS idx_token_stats_user_id ON token_stats(user_id)');
+        d.run('ALTER TABLE token_stats ADD COLUMN user_id TEXT DEFAULT NULL');
+        d.run('CREATE INDEX IF NOT EXISTS idx_token_stats_user_id ON token_stats(user_id)');
         console.log('[数据库迁移] token_stats 表添加 user_id 列');
       }
     }
   } catch (e) { }
 
   try {
-    const thCols = tokenStatsDb!.exec("PRAGMA table_info(token_history)");
+    const thCols = d.exec("PRAGMA table_info(token_history)");
     if (thCols.length > 0) {
       const thColNames = thCols[0].values.map((row: any[]) => row[1]);
       if (!thColNames.includes('user_id')) {
-        tokenStatsDb!.run('ALTER TABLE token_history ADD COLUMN user_id TEXT DEFAULT NULL');
-        tokenStatsDb!.run('CREATE INDEX IF NOT EXISTS idx_token_history_user_id ON token_history(user_id)');
+        d.run('ALTER TABLE token_history ADD COLUMN user_id TEXT DEFAULT NULL');
+        d.run('CREATE INDEX IF NOT EXISTS idx_token_history_user_id ON token_history(user_id)');
         console.log('[数据库迁移] token_history 表添加 user_id 列');
       }
     }
   } catch (e) { }
+}
+
+async function initTokenStatsDb(): Promise<void> {
+  tokenStatsDb = openTokenStatsDatabase();
 
   await migrateTokenStatsFromJson();
 
@@ -1173,8 +1264,6 @@ async function initTokenStatsDb(): Promise<void> {
     `);
     console.log('[数据库维护] 清理 token_history 历史记录');
   } catch (e) { }
-
-  saveTokenStatsToFile();
 
   console.log('Token统计数据库初始化完成');
 }
@@ -1233,16 +1322,6 @@ async function migrateTokenStatsFromJson(): Promise<void> {
   insertHistory.free();
 
   console.log(`迁移 ${Object.keys(jsonData).length} 个token统计到数据库`);
-}
-
-function saveTokenStatsToFile(): void {
-  if (tokenStatsDb) {
-    const data = tokenStatsDb.export();
-    const buffer = Buffer.from(data);
-    const tmpPath = tokenStatsDbPath + '.tmp';
-    fs.writeFileSync(tmpPath, buffer);
-    fs.renameSync(tmpPath, tokenStatsDbPath);
-  }
 }
 
 function startDailyBackup(): void {
@@ -1336,14 +1415,14 @@ function startDailyBackup(): void {
   }, 60 * 60 * 1000);
 }
 
-function getDb(): SqlJsDatabase {
+function getDb(): CompatDatabase {
   if (!db) {
     throw new Error('数据库未初始化，请先调用 initDb()');
   }
   return dbProxy;
 }
 
-function getTokenStatsDb(): SqlJsDatabase {
+function getTokenStatsDb(): CompatDatabase {
   if (!tokenStatsDb) {
     throw new Error('Token统计数据库未初始化');
   }
@@ -1363,4 +1442,4 @@ function getJwtSecret(): string {
   return secret;
 }
 
-export { initDb, getDb, saveToFile, flushToFile, saveTokenStatsToFile, getTokenStatsDb, saveTokenStats, getJwtSecret };
+export { initDb, getDb, saveToFile, flushToFile, saveTokenStatsToFile, getTokenStatsDb, saveTokenStats, getJwtSecret, closeDatabases };

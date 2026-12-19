@@ -238,7 +238,7 @@ agent-pilot/
 |------|------|
 | 前端 | React 18, TypeScript, Vite 5, Tailwind CSS 3 |
 | 后端 | Node.js, Express, WebSocket (ws) |
-| 数据库 | SQLite (sql.js) |
+| 数据库 | SQLite (Node 内置 node:sqlite) |
 | 认证 | JWT (jsonwebtoken) |
 | 文件上传 | multer |
 | 语法高亮 | highlight.js, react-syntax-highlighter |

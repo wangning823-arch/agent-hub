@@ -23,7 +23,7 @@ import { summarizeSession } from './summary-service';
 
 // ==================== Local Interfaces ====================
 
-/** sql.js Database thin interface (subset used in this file) */
+/** 数据库薄接口（本文件用到的子集，由 db.ts 的适配层提供） */
 interface SqlDb {
   exec(sql: string): Array<{ columns: string[]; values: unknown[][] }>;
   run(sql: string, params?: unknown[]): void;
