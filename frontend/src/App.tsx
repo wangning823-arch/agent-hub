@@ -470,7 +470,6 @@ export default function App() {
       if (!res.ok || result.error) {
         const errMsg: string = result.error || `服务器错误 (${res.status})`
         console.error('恢复会话失败:', errMsg)
-        setLoadingSessionId(null)
         toast.error('恢复会话失败: ' + errMsg, 0)
         return
       }
@@ -485,12 +484,12 @@ export default function App() {
           return [...prev, result.session]
         })
         setActiveSession(result.session.id)
-        // loadingSessionId 已经在点击时设置了
       }
     } catch (error) {
       console.error('恢复会话请求失败:', error)
-      setLoadingSessionId(null)
       toast.error('恢复会话失败: ' + (error as Error).message, 0)
+    } finally {
+      setLoadingSessionId(current => current === sessionId ? null : current)
     }
   }
 

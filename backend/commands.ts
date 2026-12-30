@@ -1,6 +1,7 @@
 /**
  * Claude Code 命令定义
  */
+import { homedir } from 'os';
 import * as fs from 'fs';
 import * as path from 'path';
 import { execSync, execFile } from 'child_process';
@@ -28,6 +29,7 @@ interface ModelOption {
   free?: boolean;
   // 由本机 CLI 直接列出（如 `opencode models`），可用性取决于本机 CLI 登录状态而非数据库 provider 授权
   fromCli?: boolean;
+  isDefault?: boolean;
 }
 
 interface EffortOption {
@@ -318,12 +320,48 @@ function getNpmBinPath(): string {
   }
 }
 
-// Codex - 从数据库获取用户可用的模型
-function loadCodexModels(): ModelOption[] {
+// 以服务进程使用的 Codex 登录状态为准，兼容系统密钥环。
+async function loadChatGPTModels(): Promise<ModelOption[]> {
+  const loggedIn = await new Promise<boolean>(resolve => {
+    execFile(process.env.CODEX_CLI_PATH || 'codex', ['login', 'status'], { timeout: 3000 },
+      (err, stdout, stderr) => resolve(!err && /logged in using chatgpt/i.test(stdout + stderr)));
+  });
+  if (!loggedIn) return [];
+
+  const home = process.env.CODEX_HOME || path.join(homedir(), '.codex');
+  let configured = '';
+  try {
+    const root = fs.readFileSync(path.join(home, 'config.toml'), 'utf8').split(/^\s*\[/m)[0];
+    const provider = root.match(/^\s*model_provider\s*=\s*["']([^"']+)/m)?.[1];
+    if (!provider || provider === 'openai') {
+      configured = root.match(/^\s*model\s*=\s*["']([^"']+)/m)?.[1] || '';
+    }
+  } catch { /* 首次登录可能没有配置文件 */ }
+
+  const models: ModelOption[] = [];
+  try {
+    const cache = JSON.parse(fs.readFileSync(path.join(home, 'models_cache.json'), 'utf8'));
+    for (const m of cache.models) {
+      if (m?.visibility !== 'list' || typeof m.slug !== 'string' || !m.slug) continue;
+      models.push({
+        id: m.slug, name: `ChatGPT · ${m.display_name || m.slug}`, description: 'ChatGPT',
+        fromCli: true, isDefault: m.slug === configured, contextLimit: m.context_window
+      });
+    }
+  } catch { /* CLI 尚未生成缓存时使用配置中的模型 */ }
+  if (!models.length) {
+    models.push({ id: configured, name: configured ? `ChatGPT · ${configured}` : 'ChatGPT 默认模型',
+      description: 'ChatGPT', fromCli: true, isDefault: true });
+  }
+  return models;
+}
+
+async function loadCodexModels(): Promise<ModelOption[]> {
+  const models = await loadChatGPTModels();
   try {
     const { getDb } = require('./db');
     const db = getDb();
-    if (!db) return getDefaultCodexModels();
+    if (!db) return models.length ? models : getDefaultCodexModels();
 
     // 获取所有 provider 及其 model
     const result = db.exec(`
@@ -334,12 +372,7 @@ function loadCodexModels(): ModelOption[] {
       ORDER BY p.name, m.name
     `);
 
-    if (!result.length || !result[0].values.length) {
-      return getDefaultCodexModels();
-    }
-
-    const models: ModelOption[] = [];
-    for (const row of result[0].values) {
+    for (const row of result[0]?.values || []) {
       const [modelId, modelName, providerId, contextLimit, outputLimit, providerName] = row;
       // 模型 ID 格式: provider_id/model_id（方便后续查找 provider 和 API key）
       const fullId = `${providerId}/${modelId}`;
@@ -351,7 +384,7 @@ function loadCodexModels(): ModelOption[] {
     return models.length > 0 ? models : getDefaultCodexModels();
   } catch (e: any) {
     console.warn('读取 Codex 模型列表失败:', e.message);
-    return getDefaultCodexModels();
+    return models.length ? models : getDefaultCodexModels();
   }
 }
 
@@ -573,6 +606,13 @@ const OPENCODE_VARIANTS: EffortOption[] = [
   { id: 'max', name: '最大', description: '最深入分析' }
 ];
 
+const CODEX_EFFORT_LEVELS: EffortOption[] = [
+  { id: 'low', name: '低', description: '快速响应' },
+  { id: 'medium', name: '中', description: '平衡速度和推理深度' },
+  { id: 'high', name: '高', description: '深入推理' },
+  { id: 'xhigh', name: '超高', description: '最深入的推理' }
+];
+
 // 推理强度选项 - Mimo
 const MIMO_VARIANTS: EffortOption[] = [
   { id: 'minimal', name: '极简', description: '最快响应' },
@@ -588,7 +628,7 @@ function getEffortsForAgent(agentType: AgentType): EffortOption[] {
     case 'opencode':
       return OPENCODE_VARIANTS;
     case 'codex':
-      return []; // Codex 没有努力程度选项
+      return CODEX_EFFORT_LEVELS;
     case 'mimo':
       return MIMO_VARIANTS;
     default:

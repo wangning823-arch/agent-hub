@@ -12,6 +12,7 @@ import type { AgentOptions } from '../types';
 interface CodexOptions extends AgentOptions {
   fullAuto?: boolean;
   model?: string;
+  effort?: string;
 }
 
 interface HealthCheckResult {
@@ -128,6 +129,15 @@ function updateCodexConfig(model: string): void {
 // 所以需要设置所有可能的 provider API key，确保无论 config.toml 怎么配都能找到
 function getCodexEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
+  // Keep proxy settings available to the Codex CLI even when the backend
+  // environment uses only one casing (common with Windows or service managers).
+  for (const key of ['http_proxy', 'https_proxy', 'all_proxy', 'no_proxy']) {
+    const value = env[key] || env[key.toUpperCase()];
+    if (value) {
+      env[key] = value;
+      env[key.toUpperCase()] = value;
+    }
+  }
   const npmBin = getNpmGlobalBin();
   if (npmBin && env.PATH && !env.PATH.includes(npmBin)) {
     env.PATH = npmBin + ':' + env.PATH;
@@ -288,12 +298,18 @@ class CodexAgent extends Agent {
 
       // 自动批准模式
       if (this.options.fullAuto !== false) {
-        args.push('--full-auto');
+        args.push('-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="on-request"');
       }
 
       // 指定模型
       if (modelId) {
+        // ChatGPT 模型使用裸 ID，避免沿用上次切换第三方模型写入的 provider。
+        if (!fullModel.includes('/')) args.push('-c', 'model_provider="openai"');
         args.push('--model', modelId);
+      }
+
+      if (this.options.effort && ['low', 'medium', 'high', 'xhigh'].includes(this.options.effort)) {
+        args.push('--effort', this.options.effort);
       }
 
       // JSON 输出以便解析事件（exec 和 exec resume 都支持 --json）
@@ -313,7 +329,9 @@ class CodexAgent extends Agent {
       // 设置所有 provider 的 API key 环境变量
       const proc: ChildProcess = spawn(codexPath, args, {
         cwd: this.workdir,
-        stdio: ['pipe', 'pipe', 'pipe'],
+        // The prompt is passed as an argument. An open stdin pipe makes Codex
+        // wait for EOF before it starts responding, especially on resume.
+        stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...getCodexEnv(), PWD: this.workdir }
       });
       this.activeProc = proc;

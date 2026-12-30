@@ -28,6 +28,7 @@ import {
 // ---- Type Definitions ----
 
 interface OptionItem {
+  isDefault?: boolean
   id: string
   name: string
   description?: string
@@ -434,8 +435,14 @@ export default function Sidebar({
     try {
       const params = new URLSearchParams({ agentType })
       if (workdir) params.set('workdir', workdir)
-      const data = await fetch(`${API_BASE}/options?${params}`).then(r => r.json())
-      setOptions(data)
+      const response = await fetch(`${API_BASE}/options?${params}`)
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const data = await response.json()
+      setOptions({
+        modes: Array.isArray(data?.modes) ? data.modes : [],
+        models: Array.isArray(data?.models) ? data.models : [],
+        efforts: Array.isArray(data?.efforts) ? data.efforts : []
+      })
     } catch (error) { console.error('加载选项失败:', error) }
   }
 
@@ -491,6 +498,7 @@ export default function Sidebar({
     window.dispatchEvent(event)
   }
 
+  const defaultModel = options.models?.find(model => model.isDefault)
   const currentOptions = activeSession ? sessionOptions[activeSession] || {} : {}
 
   const handleOptionChange = async (type: string, value: string) => {
@@ -938,8 +946,8 @@ export default function Sidebar({
                       onChange={(e: React.ChangeEvent<HTMLSelectElement>) => handleOptionChange('model', e.target.value)}
                       className="select-field w-full"
                     >
-                      <option value="">默认模型</option>
-                      {options.models.map(model => (
+                      <option value="">{defaultModel?.id ? `默认模型（${defaultModel.name}）` : defaultModel?.name || '默认模型'}</option>
+                      {options.models.filter(model => model.id).map(model => (
                         <option key={model.id} value={model.id}>{model.name}</option>
                       ))}
                     </select>
