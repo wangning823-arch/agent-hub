@@ -4,6 +4,7 @@
  * 注意：Codex 必须在 git 仓库内运行
  */
 import Agent from './base';
+import { compactCodexThread, readCodexContext } from './codex-context';
 import { spawn, execSync, ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -253,6 +254,7 @@ class CodexAgent extends Agent {
       this.isRunning = false;
       throw new Error('Codex CLI 未发现或不可用，请确保 CODEX_CLI_PATH 指向正确的二进制，或在 PATH 中可访问。');
     }
+    await this.refreshContextUsage();
     this.emit('started');
 
     // 发送欢迎消息
@@ -269,6 +271,15 @@ class CodexAgent extends Agent {
   async send(message: string): Promise<void> {
     if (!this.isRunning) {
       throw new Error('Agent未运行');
+    }
+
+    if (message.trim() === '/compact') {
+      await this.compact();
+      return;
+    }
+    if (message.trim() === '/context') {
+      await this.refreshContextUsage();
+      return;
     }
 
     // 通知前端正在处理
@@ -363,7 +374,7 @@ class CodexAgent extends Agent {
         }
       });
 
-      proc.on('close', (code) => {
+      proc.on('close', async (code) => {
         // 处理剩余输出
         if (stdoutBuffer.trim()) {
           this.handleOutput(stdoutBuffer.trim());
@@ -383,6 +394,8 @@ class CodexAgent extends Agent {
         console.log(`[Codex] 进程退出，exit code: ${code}, session: ${this.codexSessionId || 'none'}`);
 
         this.activeProc = null;
+        // Read the latest per-request context usage after the rollout is flushed.
+        await this.refreshContextUsage();
         // 注意：不在这里 emit stopped，让会话保持活跃以便后续 resume
         resolve();
       });
@@ -403,6 +416,31 @@ class CodexAgent extends Agent {
         reject(err);
       });
     });
+  }
+
+  async refreshContextUsage(): Promise<void> {
+    if (!this.codexSessionId) return;
+    const home = process.env.CODEX_HOME || path.join(process.env.HOME || '/root', '.codex');
+    const usage = await readCodexContext(home, this.codexSessionId);
+    if (usage) this.emit('message', { type: 'context_usage', content: usage });
+  }
+
+  async compact(): Promise<void> {
+    if (this.activeProc) throw new Error('Agent正在执行任务，请等待完成后再压缩');
+    if (!this.codexSessionId) {
+      this.emit('message', { type: 'status', content: '当前没有需要压缩的 Codex 上下文' });
+      return;
+    }
+    this.emit('message', { type: 'status', content: '正在压缩 Codex 上下文...' });
+    try {
+      await compactCodexThread(process.env.CODEX_CLI_PATH || 'codex', this.codexSessionId,
+        this.workdir, getCodexEnv(), proc => { this.activeProc = proc; },
+        usage => this.emit('message', { type: 'context_usage', content: usage }));
+      await this.refreshContextUsage();
+      this.emit('message', { type: 'status', content: '✅ Codex 上下文压缩完成' });
+    } finally {
+      this.activeProc = null;
+    }
   }
 
   /**

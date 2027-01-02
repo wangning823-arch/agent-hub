@@ -259,7 +259,7 @@ export default function ChatPanel({
     fetch(`${API_BASE}/sessions/${sessionId}`)
       .then(r => r.json())
       .then(data => {
-        if (data.contextUsage && data.contextUsage.percentage > 0) {
+        if (data.contextUsage && data.contextUsage.contextWindow > 0) {
           setContextUsage(data.contextUsage)
           sessionStorage.setItem(`contextUsage_${sessionId}`, JSON.stringify(data.contextUsage))
         }
@@ -1703,7 +1703,7 @@ export default function ChatPanel({
 
   // 点击上下文百分比 - 通过 WebSocket 发送 /compact 命令
   const handleContextClick = () => {
-    if (contextUsage.percentage < 50 || isWorking) return;
+    if (isWorking) return;
 
     if (confirm(`上下文已使用 ${contextUsage.percentage}%，是否压缩以释放空间？`)) {
       if (wsRef.current && wsRef.current.readyState === 1) {
@@ -2342,12 +2342,12 @@ export default function ChatPanel({
                   style={{
                     background: isWorking ? 'var(--bg-secondary)' : contextUsage.percentage > 80 ? 'var(--error-soft)' : contextUsage.percentage > 50 ? 'var(--warning-soft)' : 'var(--success-soft)',
                     color: isWorking ? 'var(--text-secondary)' : contextUsage.percentage > 80 ? 'var(--error)' : contextUsage.percentage > 50 ? 'var(--warning)' : 'var(--success)',
-                    cursor: isWorking || contextUsage.percentage < 50 ? 'default' : 'pointer'
+                    cursor: isWorking ? 'default' : 'pointer'
                   }}
                   title={isWorking ? '任务进行中...' : `上下文使用: ${contextUsage.inputTokens.toLocaleString()} / ${contextUsage.contextWindow.toLocaleString()}`}
                   onClick={() => handleContextClick()}
                 >
-                  {isWorking ? '处理中...' : `${contextUsage.percentage}%`}
+                  {`${contextUsage.percentage}%`}
                   {!isWorking && contextUsage.percentage > 50 && ' ⚠️'}
                 </div>
               )}

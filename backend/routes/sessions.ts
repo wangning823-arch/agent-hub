@@ -83,6 +83,7 @@ export default (sessionManager: any, projectManager?: any) => { // TODO: type th
       if (!session) {
         return res.status(404).json({ error: '会话不存在' });
       }
+      if (session.isCompacting) return res.status(409).json({ error: '正在压缩上下文，请等待完成后再停止' });
       // 完全停止Agent
       if (session.agent) {
         try {
@@ -109,6 +110,7 @@ export default (sessionManager: any, projectManager?: any) => { // TODO: type th
       if (!session) {
         return res.status(404).json({ error: '会话不存在' });
       }
+      if (session.isCompacting) return res.status(409).json({ error: '正在压缩上下文，请等待完成后再中断' });
       console.log(`[interrupt] 会话 ${req.params.id}, agentType=${session.agentType}, hasAgent=${!!session.agent}, agentRunning=${session.agent?.isRunning}`);
       // 中断当前任务，保持Agent可用
       if (session.agent && typeof session.agent.interrupt === 'function') {
@@ -297,9 +299,23 @@ export default (sessionManager: any, projectManager?: any) => { // TODO: type th
         return res.status(400).json({ error: 'Agent不支持此操作' });
       }
 
+      if (session.agentType === 'codex') {
+        if (session.isWorking) return res.status(409).json({ error: 'Agent正在执行任务，请等待完成后再压缩' });
+        session.isWorking = true;
+        sessionManager.broadcast(session.id, { type: 'status', content: 'task_started' });
+        try {
+          await session.agent.send('/compact');
+        } finally {
+          session.isWorking = false;
+          sessionManager.broadcast(session.id, { type: 'status', content: 'task_done' });
+        }
+        return res.json({ success: true, message: '压缩完成', contextUsage: session.contextUsage || null });
+      }
+
       // OpenCode/Mimo run 模式不支持内部 /compact：复用 SessionManager 逻辑
       // （摘要成功后再清 session，失败保留原会话）
       if (session.agentType === 'opencode' || session.agentType === 'mimo') {
+        if (session.isWorking || session.isCompacting) return res.status(409).json({ error: 'Agent正在执行任务，请等待完成后再压缩' });
         const result = await sessionManager._handleCompact(session);
         if (!result.success) {
           return res.status(500).json({ error: result.message, contextUsage: null });

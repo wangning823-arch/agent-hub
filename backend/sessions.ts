@@ -76,6 +76,7 @@ interface SessionInstance {
   updatedAt: Date | undefined;
   isActive: boolean;
   isWorking?: boolean;
+  isCompacting?: boolean;
   isStarting?: boolean;
   agent?: AgentBase;
   messages: SessionMessage[];
@@ -761,7 +762,7 @@ Violation of these rules will result in immediate termination of the session.
       throw new Error(`会话不存在: ${sessionId}`);
     }
 
-    if (session.isWorking) {
+    if (session.isWorking || session.isCompacting) {
       throw new Error('Agent正在执行任务，请等待完成后再发送');
     }
 
@@ -795,7 +796,19 @@ Violation of these rules will result in immediate termination of the session.
 
     let agentError: Error | null = null;
     try {
-      await session.agent!.send(messageForAgent);
+      if (message.trim() === '/compact' && (session.agentType === 'mimo' || session.agentType === 'opencode')) {
+        // EventEmitter does not await async listeners. Keep this task pending until
+        // the summary has been saved and pendingHistory is ready for the next turn.
+        session.isCompacting = true;
+        try {
+          const result = await this._compactContext(session);
+          if (!result.success) throw new Error(result.message);
+        } finally {
+          session.isCompacting = false;
+        }
+      } else {
+        await session.agent!.send(messageForAgent);
+      }
     } catch (error) {
       agentError = error as Error;
       this.broadcast(sessionId, {
@@ -982,6 +995,15 @@ Violation of these rules will result in immediate termination of the session.
       if (msg.conversationId && !msg.subtask_id) {
         session.conversationId = msg.conversationId;
         this.saveSession(session);
+      }
+
+      if (msg.type === 'context_usage' && msg.content && session.agentType === 'codex') {
+        const usage = typeof msg.content === 'string' ? JSON.parse(msg.content) : msg.content as any;
+        if (Number.isFinite(usage.usedTokens) && usage.totalTokens > 0) {
+          session.contextUsage = { inputTokens: usage.usedTokens, contextWindow: usage.totalTokens,
+            percentage: usage.percentage };
+          this.saveSession(session);
+        }
       }
 
       if (msg.type === 'token_usage' && msg.content && this.tokenTracker) {
@@ -1597,7 +1619,25 @@ Violation of these rules will result in immediate termination of the session.
    * 并通过 pendingHistory 注入摘要，避免记忆丢失。
    */
   async _handleCompact(session: SessionInstance): Promise<{ success: boolean; message: string }> {
+    if (session.isWorking || session.isCompacting) {
+      return { success: false, message: 'Agent正在执行任务，请等待完成后再压缩' };
+    }
+    session.isWorking = true;
+    session.isCompacting = true;
+    this.broadcast(session.id, { type: 'status', content: 'task_started' });
+    try {
+      return await this._compactContext(session);
+    } finally {
+      session.isCompacting = false;
+      session.isWorking = false;
+      this.broadcast(session.id, { type: 'status', content: 'task_done' });
+      this.saveSession(session);
+    }
+  }
+
+  private async _compactContext(session: SessionInstance): Promise<{ success: boolean; message: string }> {
     console.log(`[Compact] 处理会话 ${session.id} 的 compact 请求`);
+    this.broadcast(session.id, { type: 'status', content: '🔄 正在压缩上下文，请稍候...' });
 
     const agent = session.agent as any;
     if (!agent) {

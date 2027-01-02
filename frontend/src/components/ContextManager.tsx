@@ -64,8 +64,10 @@ export default function ContextManager({ sessionId, onClose }: ContextManagerPro
 
     setLoading(true)
     try {
-      await fetch(`${API_BASE}/sessions/${sessionId}/compact`, { method: 'POST' })
-      toast.success('已发送压缩命令')
+      const response = await fetch(`${API_BASE}/sessions/${sessionId}/compact`, { method: 'POST' })
+      const result = await response.json()
+      if (!response.ok || !result.success) throw new Error(result.error || '压缩失败')
+      toast.success('上下文压缩完成')
       setTimeout(loadContextInfo, 1000)
     } catch (error: any) {
       toast.error('压缩失败: ' + error.message)

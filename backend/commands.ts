@@ -650,6 +650,8 @@ const OPENCODE_COMMANDS: CommandDef[] = [
 
 // Codex 命令定义
 const CODEX_COMMANDS: CommandDef[] = [
+  { id: 'compact', name: '/compact', description: '压缩 Codex 上下文，保留会话', category: '会话', usage: '/compact' },
+  { id: 'context', name: '/context', description: '查看当前上下文用量', category: '会话', usage: '/context' },
   { id: 'implement', name: '实现功能', description: '实现新功能', category: '开发', usage: 'Implement the requested feature' },
   { id: 'review', name: '代码审查', description: '审查代码变更', category: '审查', usage: 'Review the code changes' },
   { id: 'refactor', name: '重构', description: '重构代码', category: '开发', usage: 'Refactor the code for better quality' },
